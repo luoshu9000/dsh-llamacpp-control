@@ -33,11 +33,10 @@ function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload))
 }
 
-function rejectIfUntrusted(ctx, req, res) {
-  const rejection = ctx.connection.requestRejection(req)
-  if (rejection === undefined) return false
-  res.statusCode = rejection
-  res.end()
+// DSH WebServer authenticates required routes before calling the handler.
+function rejectWithoutPeer(peer, res) {
+  if (peer && !peer.signal?.aborted) return false
+  sendJson(res, 401, { message: 'DSH sign-in required.' })
   return true
 }
 
@@ -114,7 +113,8 @@ function normalizeLocalModels(config) {
     if (!item || typeof item !== 'object' || typeof item.model !== 'string' || typeof item.displayName !== 'string' || typeof item.manifestPath !== 'string') {
       throw new Error('Every local model needs model, displayName, and manifestPath strings')
     }
-    if (item.manifestPath.startsWith('/') || item.manifestPath.split('/').includes('..')) {
+    const parts = item.manifestPath.split('/')
+    if (parts.length !== 4 || !parts.every(part => part !== '.' && part !== '..' && /^[A-Za-z0-9_.:-]+$/.test(part))) {
       throw new Error('ollama-control local model manifestPath must stay below the manifests directory')
     }
     return item
@@ -155,14 +155,32 @@ async function ollamaPs() {
   }
 }
 
+async function modelManifestExists(root, relativePath) {
+  const [host, namespace, model, tag] = relativePath.split('/')
+  const v2Host = ['registry.ollama.ai', 'ollama.com'].includes(host.toLowerCase())
+    ? 'ollama.com' : host.replaceAll(':', '%3A')
+  const paths = [
+    join(root, 'models', 'manifests', relativePath),
+    join(root, 'models', 'manifests-v2', v2Host, namespace, model, tag),
+  ]
+  for (const path of paths) {
+    try {
+      if ((await stat(path)).isFile()) {
+        await access(path, constants.R_OK)
+        return true
+      }
+    } catch { /* A missing or unreadable manifest is not installed. */ }
+  }
+  return false
+}
+
 async function localModelStates(root, localModels, service) {
   const tags = service === 'stopped' ? null : await ollamaTags()
   const processes = service === 'stopped' ? { models: [] } : await ollamaPs().catch(() => ({ models: [] }))
   const registered = new Set(Array.isArray(tags?.models) ? tags.models.map(item => item.name) : [])
   const loaded = new Set(Array.isArray(processes?.models) ? processes.models.map(item => item.name) : [])
   return Promise.all(localModels.map(async item => {
-    const manifest = join(root, 'models', 'manifests', item.manifestPath)
-    const onDisk = await access(manifest, constants.R_OK).then(() => true, () => false)
+    const onDisk = await modelManifestExists(root, item.manifestPath)
     const isRegistered = registered.has(item.model)
     return {
       model: item.model, displayName: item.displayName,
@@ -225,9 +243,10 @@ export function apply(ctx, config) {
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
+    auth: 'required',
     path: STATUS_ROUTE,
-    handler: async (req, res) => {
-      if (rejectIfUntrusted(ctx, req, res)) return
+    handler: async (req, res, peer) => {
+      if (rejectWithoutPeer(peer, res)) return
       if (req.method !== 'GET') {
         res.statusCode = 405
         res.setHeader('allow', 'GET')
@@ -240,9 +259,10 @@ export function apply(ctx, config) {
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
+    auth: 'required',
     path: TOGGLE_ROUTE,
-    handler: async (req, res) => {
-      if (rejectIfUntrusted(ctx, req, res)) return
+    handler: async (req, res, peer) => {
+      if (rejectWithoutPeer(peer, res)) return
       if (req.method !== 'POST') {
         res.statusCode = 405
         res.setHeader('allow', 'POST')
@@ -276,9 +296,10 @@ export function apply(ctx, config) {
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
+    auth: 'required',
     path: MODELS_ROUTE,
-    handler: async (req, res) => {
-      if (rejectIfUntrusted(ctx, req, res)) return
+    handler: async (req, res, peer) => {
+      if (rejectWithoutPeer(peer, res)) return
       if (req.method !== 'GET') {
         res.statusCode = 405
         res.setHeader('allow', 'GET')
@@ -296,9 +317,10 @@ export function apply(ctx, config) {
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
+    auth: 'required',
     path: LOAD_ROUTE,
-    handler: async (req, res) => {
-      if (rejectIfUntrusted(ctx, req, res)) return
+    handler: async (req, res, peer) => {
+      if (rejectWithoutPeer(peer, res)) return
       if (req.method !== 'POST') {
         res.statusCode = 405
         res.setHeader('allow', 'POST')
@@ -329,8 +351,7 @@ export function apply(ctx, config) {
           return
         }
         if (service === 'stopped') {
-          const manifest = join(root, 'models', 'manifests', entry.manifestPath)
-          try { await access(manifest, constants.R_OK) } catch {
+          if (!await modelManifestExists(root, entry.manifestPath)) {
             sendJson(res, 409, { message: 'The selected model is not installed in the managed Ollama directory.' })
             return
           }
@@ -353,9 +374,10 @@ export function apply(ctx, config) {
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
+    auth: 'required',
     path: IMPORTS_ROUTE,
-    handler: async (req, res) => {
-      if (rejectIfUntrusted(ctx, req, res)) return
+    handler: async (req, res, peer) => {
+      if (rejectWithoutPeer(peer, res)) return
       if (req.method !== 'GET') {
         res.statusCode = 405
         res.setHeader('allow', 'GET')
@@ -373,9 +395,10 @@ export function apply(ctx, config) {
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
+    auth: 'required',
     path: IMPORT_ROUTE,
-    handler: async (req, res) => {
-      if (rejectIfUntrusted(ctx, req, res)) return
+    handler: async (req, res, peer) => {
+      if (rejectWithoutPeer(peer, res)) return
       if (req.method !== 'POST') {
         res.statusCode = 405
         res.setHeader('allow', 'POST')

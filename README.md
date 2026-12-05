@@ -71,7 +71,7 @@ cannot provide an arbitrary model name, executable, or filesystem path.
 The default registered model is `minicpm5-2b:q4km`. Configure models for your
 own machine with `localModels` in the Web profile's
 `~/.dsh/profiles/web/cordis.patch.yml`; each manifest path is relative to the
-Ollama manifests directory. For example:
+legacy Ollama manifests directory. The same entry also resolves the model in Ollama's newer `manifests-v2` layout. For example:
 
 ```yaml
 - id: ollama-control
@@ -214,8 +214,9 @@ keys.
 
 ## Compatibility
 
-Validated with DeepSeek Harness `0.1.7-alpha.1` on Linux/WSL. DSH's
-client-bundle protocol is internal and may change in later releases.
+This version targets DeepSeek Harness `0.2.3-alpha.3` on Linux/WSL.
+The control routes require DSH's authenticated route peer; they do not
+use the legacy per-request guard. DSH's client-bundle protocol may change.
 
 ## License
 
