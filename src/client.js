@@ -303,7 +303,7 @@ export function apply(ctx) {
   const controller = new LlamaCppControlController()
   ctx.effect(() => { controller.start(); return () => controller.stop() }, 'llamacpp-control: shared browser controller')
   const face = owner => () => ({
-    owner, hooks: { ollamaControl: controller.view },
+    owner, hooks: { llamaCppControl: controller.view },
     open: (value, trigger) => controller.open(value, trigger), close: () => controller.close(),
     choose: model => controller.choose(model), setOption: (key, value) => controller.setOption(key, value),
     setSaveDefault: value => controller.setSaveDefault(value), saveSettings: () => controller.saveSettings(),

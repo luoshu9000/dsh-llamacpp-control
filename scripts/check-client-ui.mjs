@@ -36,7 +36,10 @@ try {
     },
   })
   const props = slotRegistration.config.inject()
-  const store = props.hooks.ollamaControl
+  // Match DSH slot assembly: hook names become useX props, not hand-wired props.
+  const hooks = Object.fromEntries(Object.entries(props.hooks).map(([name, source]) =>
+    ['use' + name[0].toUpperCase() + name.slice(1), selector => selector(source.getSnapshot())]))
+  const store = props.hooks.llamaCppControl
   store.set({ ...store.getSnapshot(), service: 'managed', models: [model], selected: model.model, dialogOwner: 'session' })
   const render = element => {
     if (element == null || typeof element !== 'object') return element
@@ -46,7 +49,7 @@ try {
   const flatten = element => element && typeof element === 'object'
     ? [element, ...element.children.flatMap(flatten)] : []
   let tree = flatten(render(createElement(slotRegistration.Component, {
-    ...props, useLlamaCppControl: selector => selector(store.getSnapshot()),
+    ...props, ...hooks,
   })))
   const style = tree.filter(node => node.type === 'style').map(node => node.children.join('')).join('\n')
   assert.match(style, /prefers-color-scheme: dark/)
@@ -58,7 +61,7 @@ try {
   assert.ok(tree.some(node => node.type === 'input' && node.props.role === 'switch' && !node.props.disabled))
   store.set({ ...store.getSnapshot(), service: 'stopped', models: [{ ...model, registered: false }] })
   const renderDialog = () => flatten(render(createElement(slotRegistration.Component, {
-    ...props, useLlamaCppControl: selector => selector(store.getSnapshot()),
+    ...props, ...hooks,
   })))
   const button = (label) => renderDialog().find(node => node.type === 'button' && node.children.includes(label))
   assert.equal(button('仅启动 llama.cpp').props.disabled, false)
