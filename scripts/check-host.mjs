@@ -1,43 +1,75 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
+import { once } from 'node:events'
+import { createServer } from 'node:net'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import { apply } from '../index.js'
 
-const root = await mkdtemp(join(tmpdir(), 'dsh-ollama-check-'))
-const realFetch = globalThis.fetch
+const tmp = await mkdtemp(join(tmpdir(), 'llama-control-test-'))
+const routes = new Map()
+const context = { effect(run) { run() }, webServer: { register(route) { routes.set(route.path.split('/').at(-1), route) } } }
+const server = createServer(c => c.end())
 try {
-  const routes = new Map()
-  const ctx = { effect: (register) => register(), webServer: { register: (route) => routes.set(route.path, route) } }
-  const localModels = ['legacy', 'new', 'missing'].map(model => ({
-    model: model + ':q4', displayName: model, manifestPath: 'registry.ollama.ai/library/' + model + '/q4',
-  }))
-  for (const relative of ['manifests/registry.ollama.ai/library/legacy/q4', 'manifests-v2/ollama.com/library/new/q4']) {
-    const path = join(root, 'models', relative)
-    await mkdir(dirname(path), { recursive: true })
-    await writeFile(path, '{}')
-  }
-  apply(ctx, { root, localModels })
-  assert.equal(routes.size, 6)
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const port = server.address().port
+  const gguf = { model: 'qwen4:test', displayName: 'Qwen', modelFile: 'dir/first.gguf', extraShards: ['dir/second.gguf'],
+    mmproj: 'dir/mmproj.gguf', numCtx: 131072, mtp: 1, supportsMtp: true, expertOffload: true }
+  const dense = { model: 'dense:q4', displayName: 'Dense', modelFile: 'dense.gguf' }
+  assert.throws(() => apply(context, { root: tmp, localModels: [{ ...gguf, modelFile: '../first.gguf' }] }), /relative GGUF/)
+  assert.throws(() => apply(context, { root: tmp, localModels: [{ ...gguf, supportsMtp: false }] }), /default/)
+  assert.throws(() => apply(context, { root: tmp, localModels: [gguf, gguf] }), /unique/)
+  const root = join(tmp, 'root')
+  await mkdir(join(root, 'models/dir'), { recursive: true })
+  await mkdir(join(root, 'import'))
+  await writeFile(join(root, 'models/dir/first.gguf'), 'GGUFfake')
+  await writeFile(join(root, 'models/dir/mmproj.gguf'), 'GGUFfake')
+  await writeFile(join(tmp, 'outside.gguf'), 'GGUFfake')
+  await symlink(join(tmp, 'outside.gguf'), join(root, 'models/dense.gguf'))
+  await writeFile(join(root, 'import/added.gguf'), 'GGUFfake')
+  apply(context, { root, port, localModels: [gguf, dense], models: [{ model: 'added:q4', displayName: 'Added', fileName: 'added.gguf' }] })
   for (const r of routes.values()) assert.equal(r.auth, 'required')
-  const route = routes.get('/ollama-control/models')
-  async function get(peer) {
-    const response = { setHeader() {}, end: body => { response.body = JSON.parse(body) } }
-    await route.handler({ method: 'GET' }, response, peer)
-    return response
+  assert.equal(routes.size, 7)
+  const okPeer = { signal: new AbortController().signal }
+  async function dispatch(route, data, { peer = okPeer, method = data ? 'POST' : 'GET' } = {}) {
+    const req = Readable.from(data ? [JSON.stringify(data)] : [])
+    req.method = method
+    const res = { setHeader() {}, end(value) { this.body = value ? JSON.parse(value) : null } }
+    await routes.get(route).handler(req, res, peer)
+    return res
   }
-  let calls = 0
-  globalThis.fetch = async () => { calls++; throw new Error('service stopped') }
-  assert.equal((await get(undefined)).statusCode, 401)
-  assert.equal((await get({ signal: AbortSignal.abort() })).statusCode, 401)
-  assert.equal(calls, 0)
-  const r = await get({ signal: new AbortController().signal })
-  assert.equal(r.statusCode, 200)
+  assert.equal((await dispatch('models', undefined, { peer: null })).statusCode, 401)
+  assert.equal((await dispatch('models', undefined, { peer: { signal: AbortSignal.abort() } })).statusCode, 401)
+  assert.equal((await dispatch('models', {})).statusCode, 405)
+  assert.equal((await dispatch('toggle', {})).statusCode, 409)
+  assert.equal((await dispatch('load', { model: gguf.model, command: 'not allowed' })).statusCode, 400)
+  assert.equal((await dispatch('models')).body.service.state, 'external')
+  await new Promise(resolve => server.close(resolve))
+  let r = await dispatch('models')
   assert.equal(r.body.service.state, 'stopped')
-  assert.deepEqual(r.body.models.map(m => [m.installed, m.canLoad]), [[true, true], [true, true], [false, false]])
-  assert.throws(() => apply(ctx, { root, localModels: [{ ...localModels[0], manifestPath: '../outside/file/tag' }] }), /stay below/)
-  console.log('Host route, authenticated peer, and Ollama manifest checks passed.')
+  assert.equal(r.body.models[0].installed, false)
+  assert.equal(r.body.models[1].installed, false)
+  await writeFile(join(root, 'models/dir/second.gguf'), 'GGUFfake')
+  r = await dispatch('models')
+  assert.equal(r.body.models[0].canLoad, true)
+  assert.equal(r.body.models[0].loaded, false)
+  for (const numCtx of [32768, 65536, 131072, 262144, 524288]) {
+    assert.equal((await dispatch('settings', { model: gguf.model, numCtx, mtp: 1 })).statusCode, 409)
+  }
+  for (const args of [{ mtp: 2 }, { mtp: true }, { numCtx: '65536' }, { numCtx: 65536, load: 'true' }, { numCtx: 65536, path: '/tmp/no' }]) {
+    assert.equal((await dispatch('settings', { model: gguf.model, ...args })).statusCode, 400)
+  }
+  assert.equal((await dispatch('settings', { model: dense.model, mtp: 1 })).statusCode, 400)
+  assert.equal((await dispatch('import', { fileName: '../outside.gguf' })).statusCode, 400)
+  assert.equal((await dispatch('imports')).body.models[0].bytes, 8)
+  assert.equal((await dispatch('import', { fileName: 'added.gguf' })).statusCode, 200)
+  assert.equal(await readFile(join(root, 'models/added.gguf'), 'utf8'), 'GGUFfake')
+  assert.equal((await dispatch('imports')).body.models[0].imported, true)
+  assert.equal((await dispatch('models')).body.models[2].canLoad, true)
+  console.log('Authenticated routes, external port refusal, tag and path allowlists, split GGUF completeness, and GGUF import passed.')
 } finally {
-  globalThis.fetch = realFetch
-  await rm(root, { recursive: true, force: true })
+  if (server.listening) await new Promise(resolve => server.close(resolve))
+  await rm(tmp, { recursive: true, force: true })
 }

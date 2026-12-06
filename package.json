@@ -1,7 +1,7 @@
 {
-  "name": "dsh-ollama-control",
-  "version": "0.2.0-alpha.1",
-  "description": "A protected DSH Web header control for a managed local Ollama service.",
+  "name": "dsh-llamacpp-control",
+  "version": "0.3.0-alpha.1",
+  "description": "A protected DSH Web header control for a managed local llama.cpp service.",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -23,12 +23,15 @@
       "patch": "./cordis.patch.yml"
     },
     "client": {
-      "inject": ["@deepseek-ai/dsh-client-ui-conversation"],
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ],
       "platform": "web"
     }
   },
   "scripts": {
     "build": "node scripts/build-client.mjs",
-    "check": "node scripts/check-client-artifact.mjs"
+    "check": "node scripts/check-client-artifact.mjs",
+    "test": "npm run build && npm run check && node scripts/check-host.mjs && node scripts/check-client-ui.mjs"
   }
 }

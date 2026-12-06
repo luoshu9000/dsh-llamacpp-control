@@ -1,223 +1,111 @@
-# DSH Ollama Control
+# DSH llama.cpp Control
 
-A small [DeepSeek Harness](https://github.com/deepseek-ai/DeepSeek-Harness) Web
-bundle that adds a protected Ollama control to both the New Session page and
-the Session header.
+A DSH Web header control for one managed **llama.cpp** router. It does not
+need an Ollama daemon or CLI. Package ID: `dsh-llamacpp-control`.
+The authenticated control endpoints live under `/llamacpp-control/*`.
+Existing chat provider/model IDs are independent of the package rename.
 
-- Red play icon: the managed Ollama service is stopped; click to choose a model.
-- Green stop icon: the managed Ollama service is reachable; click to choose or stop a model.
-- Disabled spinner: a start or stop operation is in progress.
+## Upgrading from the old plugin
 
-The indicator distinguishes a managed Ollama process from another service on
-port 11434. An external process is shown but cannot be stopped or used for
-model loading through this control.
+Use `dsh-llamacpp-control` as the local dependency and bundle name, and
+rename the Web profile's plugin entry ID to `llamacpp-control` (see the
+example below). Install the llama.cpp runtime and point the local provider
+to its new endpoint. The old Ollama paths no longer drive this plugin.
+Existing chat provider/model IDs can stay unchanged if they still point to
+the correct local endpoint and matching model aliases.
 
-This plugin targets Linux and WSL. Its process-ownership check reads `/proc`,
-and the supplied service scripts use Linux shell utilities. A reachable
-service without a matching managed PID is deliberately treated as external.
+## What stays the same
 
-## Requirements
+- Open the header control and select an installed model without loading it.
+- **仅启动 llama.cpp** starts only the router. Then edit context/MTP and
+  choose **仅保存参数** or **保存并加载**. Existing generation can be
+  interrupted if its own model is unloaded to apply changed settings.
+- The context slider offers 32K, 64K, 128K, 256K, and 512K. These are
+  requested limits, not a statement that all models fit at every setting.
+  A new tag retains its configured size, even if the size is not one of
+  these five choices, until you move the slider.
+- MTP remains opt-in per model (`supportsMtp: true`). On maps to native
+  `draft-mtp` at depth 1; off maps to `none`. Only enable it for a compatible
+  GGUF with an MTP head.
+- Choose your chat model in DSH as before. The local router can autoload
+  the requested model and manages one model at a time. Idle models sleep
+  after five minutes. Light/dark styling and the controls are unchanged.
 
-This bundle does not install Ollama or download models. The tested environment
-was Ubuntu WSL, DeepSeek Harness `0.1.7-alpha.1`, Node.js `22.23.2`, pnpm
-`11.7.0`, and Ollama `0.33.3`. These are tested versions, not claimed minimums.
-The script examples use Bash, `ss` (iproute2), `curl`, and standard Linux
-utilities. Install Ollama using its [official Linux instructions](https://docs.ollama.com/linux).
+## Set up a managed root (Linux / WSL)
 
-The plugin expects a user-managed root with these fixed scripts:
-
-```text
-<ollama-root>/scripts/start.sh
-<ollama-root>/scripts/stop.sh
-```
-
-By default, `<ollama-root>` is `~/devtools/ollama`. The repository includes the
-same [start](examples/managed-ollama/scripts/start.sh) and
-[stop](examples/managed-ollama/scripts/stop.sh) scripts used in the tested WSL
-setup. They bind Ollama to `127.0.0.1:11434`, keep models under the managed
-root, and verify the recorded process before stopping it. Review them before
-using them with another installation.
-
-For a fresh managed root, place a working Ollama executable at
-`<ollama-root>/bin/ollama` **and its matching runner libraries** under
-`<ollama-root>/lib/ollama/`, preserving the layout of Ollama's official Linux
-manual-install archive. Copying only the executable can lose GPU support.
-Then install the example scripts:
-
-```bash
-OLLAMA_ROOT="$HOME/devtools/ollama"
-mkdir -p "$OLLAMA_ROOT/bin" "$OLLAMA_ROOT/scripts"
-# Install matching Ollama bin/ and lib/ contents here first (see official docs).
-install -m 755 examples/managed-ollama/scripts/start.sh "$OLLAMA_ROOT/scripts/start.sh"
-install -m 755 examples/managed-ollama/scripts/stop.sh "$OLLAMA_ROOT/scripts/stop.sh"
-"$OLLAMA_ROOT/bin/ollama" --version
-test -d "$OLLAMA_ROOT/lib/ollama"
-"$OLLAMA_ROOT/scripts/start.sh"
-```
-
-Run these commands from this repository's checkout. Do not overwrite existing
-scripts without reviewing local changes. If another Ollama instance already
-owns port 11434, stop it through its own service manager first; this plugin
-will not take control of an external process.
-
-## Selecting a local model
-
-The dialog lists only explicitly registered Ollama models and confirms that
-their manifests exist below `~/devtools/ollama/models/manifests/`. "Can attempt
-to load" does not mean that inference has been verified. Selecting a model
-starts Ollama when needed and preloads it for five minutes. The browser
-cannot provide an arbitrary model name, executable, or filesystem path.
-
-The default registered model is `minicpm5-2b:q4km`. Configure models for your
-own machine with `localModels` in the Web profile's
-`~/.dsh/profiles/web/cordis.patch.yml`; each manifest path is relative to the
-legacy Ollama manifests directory. The same entry also resolves the model in Ollama's newer `manifests-v2` layout. For example:
+1. Obtain a trusted llama.cpp build with router mode and support for your
+   models; the current setup was tested on
+   [b12977 (CUDA 12.8)](https://github.com/ggml-org/llama.cpp/releases/tag/b12977).
+   Place `llama-server` and its shared libraries under
+   `~/devtools/llama-control/runtime/`.
+2. Add GGUF files under `~/devtools/llama-control/models/`. Split GGUF
+   files must share their original numbered suffix. Put the projector
+   beside the matching model and declare its path in the config.
+3. Add these entries to the DSH Web profile patch and restart DSH Web.
+   Replace the model ID, filenames, and context with your model. You can
+   keep older model IDs as aliases. If your profile already has the
+   `llm-pi-ai` entry, merge the local provider under its `providers`.
 
 ```yaml
-- id: ollama-control
+- id: llamacpp-control
+  name: dsh-llamacpp-control
   config:
-    root: /absolute/path/to/ollama-root
+    port: 11435
     localModels:
-      - model: minicpm5-2b:q4km
-        displayName: MiniCPM5-2B Q4_K_M
-        manifestPath: registry.ollama.ai/library/minicpm5-2b/q4km
-      - model: mimo-v2.6-distill-qwen-9b:q4_k_s
-        displayName: MiMo-V2.6-Distill-Qwen-9B Q4_K_S
-        manifestPath: registry.ollama.ai/library/mimo-v2.6-distill-qwen-9b/q4_k_s
-```
-
-GGUF import routes remain allowlisted separately and are not shown in the
-model-selection dialog.
-
-### Reproduce the tested MiMo model
-
-The tested model used the main file
-[`MiMo-V2.6-Distill-Qwen-9B-Q4_K_S.gguf`](https://huggingface.co/bartowski/MiMo-V2.6-Distill-Qwen-9B-GGUF/blob/main/MiMo-V2.6-Distill-Qwen-9B-Q4_K_S.gguf)
-and the vision projector
-[`mmproj-MiMo-V2.6-Distill-Qwen-9B-f16.gguf`](https://huggingface.co/bartowski/MiMo-V2.6-Distill-Qwen-9B-GGUF/blob/main/mmproj-MiMo-V2.6-Distill-Qwen-9B-f16.gguf)
-from the [bartowski GGUF repository](https://huggingface.co/bartowski/MiMo-V2.6-Distill-Qwen-9B-GGUF).
-They are **not** included here. The files tested locally had these SHA-256
-digests (check your download with `sha256sum`):
-
-```text
-MiMo-V2.6-Distill-Qwen-9B-Q4_K_S.gguf       db48a409bf4c11033ab4bd24ff3b1ee028578a5acc62e0b34887edbed9708253
-mmproj-MiMo-V2.6-Distill-Qwen-9B-f16.gguf  ff348f3180a63188aa7285db85f550fe38acb61dd013c599eb8bad08d2cc2576
-```
-
-Save this `Modelfile`, replacing both paths with the absolute paths to your
-downloaded files. This two-`FROM` form is the one used in the tested Ollama
-`0.33.3` setup; [Ollama's Modelfile reference](https://docs.ollama.com/modelfile)
-explains GGUF paths and `ollama create`.
-
-```text
-FROM /absolute/path/to/MiMo-V2.6-Distill-Qwen-9B-Q4_K_S.gguf
-FROM /absolute/path/to/mmproj-MiMo-V2.6-Distill-Qwen-9B-f16.gguf
-PARAMETER num_ctx 16384
-```
-
-With the managed Ollama service running, import and inspect the result:
-
-```bash
-"$OLLAMA_ROOT/bin/ollama" create mimo-v2.6-distill-qwen-9b:q4_k_s -f /absolute/path/to/Modelfile
-"$OLLAMA_ROOT/bin/ollama" show mimo-v2.6-distill-qwen-9b:q4_k_s
-"$OLLAMA_ROOT/bin/ollama" list
-```
-
-The tested `ollama show` reported `Q4_K_S` plus `vision` capability. A model
-appearing in `ollama list` alone does not prove that inference succeeds. The
-tested model also returned text and image responses through Ollama's
-`/v1/chat/completions` endpoint. Model licensing and download terms remain with
-the upstream model repository.
-
-The plugin's `localModels` list controls its popup only. To make an imported
-model available in DSH's chat model selector, also merge a provider entry into
-the `llm-pi-ai` row of `~/.dsh/profiles/web/cordis.patch.yml` (do not remove
-unrelated providers):
-
-```yaml
+      - model: qwen4:local
+        displayName: Qwen4 IQ2 Vision
+        modelFile: qwen4/model-00001-of-00002.gguf
+        extraShards:
+          - qwen4/model-00002-of-00002.gguf
+        mmproj: qwen4/mmproj.gguf
+        numCtx: 131072
+        expertOffload: true
+        supportsMtp: true
+        mtp: 0
 - id: llm-pi-ai
   name: "@deepseek-ai/dsh-llm-pi-ai"
   config:
     providers:
-      ollama-local:
-        displayName: Local Ollama
+      llama-local:
+        displayName: 本地 llama.cpp
         api: openai-completions
-        baseURL: http://127.0.0.1:11434/v1
+        baseURL: http://127.0.0.1:11435/v1
+        apiKeyEnv: LLAMA_LOCAL_API_KEY
         models:
-          - id: mimo-v2.6-distill-qwen-9b:q4_k_s
-            name: MiMo-V2.6-Distill-Qwen-9B Q4_K_S
-            contextWindow: 16384
-            maxTokens: 2048
+          - id: qwen4:local
+            name: Qwen4 IQ2 Vision
+            contextWindow: 131072
+            maxTokens: 1024
             input: [text, image]
             reasoningEfforts: false
-        compat:
-          supportsDeveloperRole: false
-          supportsReasoningEffort: false
-          supportsUsageInStreaming: false
-        apiKeyEnv: OLLAMA_LOCAL_API_KEY
 ```
 
-In the tested DSH version, naming `apiKeyEnv` requires a nonempty value in
-the local credential store or launch environment. The loopback Ollama endpoint
-does not need a real remote API key; use a local placeholder and never commit
-credentials. Adjust context size and modality declarations to match any other
-model you register.
+`root` defaults to `~/devtools/llama-control`; `importRoot` defaults to
+`root/import`. Optionally set `threads` for both prompt and generation.
+The DSH provider's context metadata is independent of the saved runtime
+context. The plugin never rewrites DSH defaults or system prompts.
 
-`GET /ollama-control/status` is retained as a lightweight diagnostic endpoint
-for the managed, stopped, or external service state; the Web UI reads the
-model-aware `GET /ollama-control/models` endpoint instead.
+The plugin generates a local bearer key through DSH's credentials store at
+first start. If you change `apiKeyEnv`, use the same reference in both
+entries above. The API listens on loopback only. Do not expose the router or
+its workers externally. The UI can only operate on approved local models and
+fixed parameter options. The router runs offline, and the plugin only stops
+a process it started. Routine logs live in `root/run/llama-server.log`.
 
-## Install
+For MoE tags, set `expertOffload: true` to keep routed experts on CPU and
+place the other layers on GPU; don't set it on a dense model. The Qwen4
+n-gram table can be read on demand from mapped files, and vision projectors
+run on CPU. The model settings and router preset live under `root/run`.
+The optional `models` import list accepts entries with `model`,
+`displayName`, and an approved `fileName` (a GGUF basename in `importRoot`).
+Import does not download anything. DSH still needs a matching provider entry
+for a new chat model.
 
-Clone this repository, then build and check the DSH client artifact:
+## Development
 
-```bash
-git clone https://github.com/luoshu9000/dsh-ollama-control.git
-cd dsh-ollama-control
-pnpm install
-pnpm build
-pnpm check
+```sh
+npm test
 ```
 
-From a compatible DSH source checkout, install the bundle into the Web profile:
-
-```bash
-pnpm dsh plugin --profile web add /absolute/path/to/dsh-ollama-control
-```
-
-Restart `pnpm dsh web --port 18080` after installation or an update. Open the
-local Web page, select a registered model in the Ollama control, then select
-that model separately in the chat composer. The Web profile must contain both
-the `localModels` and `llm-pi-ai` entries above for the tested MiMo setup.
-
-## Custom root
-
-For an Ollama root other than `~/devtools/ollama`, override the installed row
-in the Web profile's `cordis.patch.yml`:
-
-```yaml
-- id: ollama-control
-  config:
-    root: /absolute/path/to/ollama
-```
-
-## Security
-
-The browser never supplies a shell command, executable path, or working
-directory. Model names are checked against the host-side allowlist. The host
-route relies on DSH browser authentication and Origin/Host checks, and invokes
-only `<root>/scripts/start.sh` or `<root>/scripts/stop.sh`. Script output is not
-returned to the browser.
-
-This project contains no model weights, Ollama blobs, logs, DSH state, or API
-keys.
-
-## Compatibility
-
-This version targets DeepSeek Harness `0.2.3-alpha.3` on Linux/WSL.
-The control routes require DSH's authenticated route peer; they do not
-use the legacy per-request guard. DSH's client-bundle protocol may change.
-
-## License
-
-[MIT](LICENSE)
+The tests cover the DSH client bundle and control payloads, authenticated
+host routes, local file and model allowlists, and basic import behavior.

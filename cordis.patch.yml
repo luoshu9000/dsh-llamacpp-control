@@ -1,4 +1,4 @@
 - insert:
-    - id: ollama-control
-      name: dsh-ollama-control
-      inject: [webServer, connection]
+    - id: llamacpp-control
+      name: dsh-llamacpp-control
+      inject: [webServer, connection, credentials]

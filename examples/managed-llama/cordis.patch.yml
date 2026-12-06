@@ -1,0 +1,31 @@
+- id: llamacpp-control
+  name: dsh-llamacpp-control
+  config:
+    port: 11435
+    localModels:
+      - model: qwen4:local
+        displayName: Qwen4 IQ2 Vision
+        modelFile: qwen4/model-00001-of-00002.gguf
+        extraShards:
+          - qwen4/model-00002-of-00002.gguf
+        mmproj: qwen4/mmproj.gguf
+        numCtx: 131072
+        expertOffload: true
+        supportsMtp: true
+        mtp: 0
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      llama-local:
+        displayName: 本地 llama.cpp
+        api: openai-completions
+        baseURL: http://127.0.0.1:11435/v1
+        apiKeyEnv: LLAMA_LOCAL_API_KEY
+        models:
+          - id: qwen4:local
+            name: Qwen4 IQ2 Vision
+            contextWindow: 131072
+            maxTokens: 1024
+            input: [text, image]
+            reasoningEfforts: false
