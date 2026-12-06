@@ -12,6 +12,41 @@ export const inject = ['webServer', 'connection', 'credentials']
 const PREFIX = '/llamacpp-control'
 const routerId = id => 'dsh-' + createHash('sha256').update(id).digest('hex').slice(0, 24)
 const CTX = [32768, 65536, 131072, 262144, 524288]
+const KV_TYPES = ['q5_1', 'q8_0', 'q4_0', 'f16']
+const MODEL_KEYS = ['numCtx', 'kvType', 'mtp', 'visionDevice', 'placement', 'gpuLayers', 'expertGpuLayers', 'hotCacheMiB', 'hotCpuPercent']
+const sameOptions = (a, b) => MODEL_KEYS.every(key => a[key] === b[key])
+const integer = (value, min, max) => Number.isInteger(value) && value >= min && value <= max
+
+function defaults(item) {
+  return { numCtx: item.numCtx, kvType: 'q5_1', mtp: item.mtp, visionDevice: 'cpu',
+    placement: item.expertOffload ? 'experts' : 'auto', gpuLayers: 0, expertGpuLayers: 0,
+    hotCacheMiB: item.hotCacheMiB ?? 0, hotCpuPercent: item.hotCpuPercent ?? 90 }
+}
+
+function validOption(item, key, value) {
+  switch (key) {
+    case 'numCtx': return CTX.includes(value) || value === item.numCtx
+    case 'kvType': return KV_TYPES.includes(value)
+    case 'mtp': return integer(value, 0, item.supportsMtp ? 8 : 0)
+    case 'visionDevice': return value === 'cpu' || (Boolean(item.mmproj) && value === 'gpu')
+    case 'placement': return ['auto', 'layers'].includes(value) || (item.expertOffload && value === 'experts')
+    case 'gpuLayers': return integer(value, 0, 999)
+    case 'expertGpuLayers': return integer(value, 0, item.expertLayers ?? 0)
+    case 'hotCacheMiB': return integer(value, 0, item.expertOffload ? 65536 : 0)
+    case 'hotCpuPercent': return integer(value, 0, 100)
+    default: return false
+  }
+}
+
+function expertCpuPattern(total, onGpu) {
+  // Offload routed experts only, leaving non-expert tensors and MTP placement unchanged.
+  const first = total - onGpu
+  // Protect extra blocks (e.g. MTP) if the configured count excludes them.
+  // A negative lookahead is supported by llama.cpp's ECMAScript tensor regex.
+  const gpu = Array.from({ length: onGpu }, (_, i) => first + i).join('|')
+  return '^blk\\.(?!(?:' + gpu + ')\\.)[0-9]+\\.ffn_.*_exps.*=CPU'
+}
+
 const VALID_ID = /^[A-Za-z0-9_.:/-]+$/
 const REL = /^([A-Za-z0-9_. -]+\/)*[A-Za-z0-9_. -]+\.gguf$/i
 const inside = (root, path) => path.startsWith(root + sep)
@@ -44,9 +79,12 @@ function normalize(config) {
     const numCtx = item.numCtx ?? 16384
     const mtp = item.mtp ?? 0
     if (!Number.isInteger(numCtx) || numCtx < 1024 || numCtx > 524288 ||
-        ![0, 1].includes(mtp) || (mtp === 1 && item.supportsMtp !== true)) throw new Error('Invalid default model settings.')
+        !integer(mtp, 0, item.supportsMtp === true ? 8 : 0)) throw new Error('Invalid default model settings.')
     if (item.supportsMtp !== undefined && typeof item.supportsMtp !== 'boolean') throw new Error('Invalid MTP capability.')
     if (item.expertOffload !== undefined && typeof item.expertOffload !== 'boolean') throw new Error('Invalid expert offload setting.')
+    if (item.expertLayers !== undefined && (!item.expertOffload || !integer(item.expertLayers, 1, 256))) throw new Error('Invalid expert layer count.')
+    if (!validOption(item, 'hotCacheMiB', item.hotCacheMiB ?? 0) ||
+        !validOption(item, 'hotCpuPercent', item.hotCpuPercent ?? 90)) throw new Error('Invalid default hot expert cache settings.')
     if (item.extraShards !== undefined && !Array.isArray(item.extraShards)) throw new Error('Invalid split GGUF list.')
     return { ...item, numCtx, mtp, modelFile: relativeGguf(item.modelFile),
       mmproj: item.mmproj === undefined ? undefined : relativeGguf(item.mmproj),
@@ -136,6 +174,7 @@ export function apply(ctx, config = {}) {
   if (!/^[A-Z_][A-Z0-9_]*$/.test(credential)) throw new Error('Invalid API key reference.')
   const models = normalize(config)
   let busy = false
+  let liveOverride = null
 
   async function api(path, body, timeout = 8000) {
     const response = await fetch('http://127.0.0.1:' + port + path, {
@@ -174,30 +213,41 @@ export function apply(ctx, config = {}) {
   }
   function effective(item, data) {
     const entry = Object.hasOwn(data, item.model) ? data[item.model] : {}
-    return { numCtx: CTX.includes(entry?.numCtx) ? entry.numCtx : item.numCtx,
-      mtp: item.supportsMtp && [0, 1].includes(entry?.mtp) ? entry.mtp : item.mtp }
+    const opts = defaults(item)
+    for (const key of MODEL_KEYS) if (validOption(item, key, entry?.[key])) opts[key] = entry[key]
+    return opts
   }
   async function installed(item) {
     const all = await Promise.all([item.modelFile, ...item.extraShards, ...(item.mmproj ? [item.mmproj] : [])]
       .map(file => modelFile(files, file)))
     return all.every(Boolean)
   }
-  async function writePreset(data) {
+  async function writePreset(data, override = liveOverride) {
     const lines = ['version = 1']
     for (const item of models) {
       if (!await installed(item)) continue
-      const opts = effective(item, data)
+      const opts = override?.model === item.model ? override.value : effective(item, data)
       const fields = {
         model: join(files, item.modelFile), alias: item.model, c: opts.numCtx,
         parallel: 1, 'flash-attn': 'on', jinja: true, 'load-on-startup': false,
         'load-mode': 'mmap', 'lazy-mode': 'on', 'cache-ram': 0,
-        'cache-type-k': 'q5_1', 'cache-type-v': 'q5_1',
+        'cache-type-k': opts.kvType, 'cache-type-v': opts.kvType,
         'sleep-idle-seconds': 300,
         'spec-type': opts.mtp ? 'draft-mtp' : 'none',
       }
-      if (opts.mtp) fields['spec-draft-n-max'] = 1
-      if (item.expertOffload) Object.assign(fields, { 'n-gpu-layers': 99, 'cpu-moe': true, fit: 'off' })
-      if (item.mmproj) Object.assign(fields, { mmproj: join(files, item.mmproj), 'no-mmproj-offload': true })
+      if (opts.mtp) fields['spec-draft-n-max'] = opts.mtp
+      if (opts.placement === 'layers') Object.assign(fields, { 'n-gpu-layers': opts.gpuLayers, fit: 'off' })
+      if (opts.placement === 'experts') {
+        Object.assign(fields, { 'n-gpu-layers': 99, fit: 'off' })
+        if (opts.expertGpuLayers > 0) fields['override-tensor'] = expertCpuPattern(item.expertLayers, opts.expertGpuLayers)
+        else fields['cpu-moe'] = true
+        if (opts.hotCacheMiB > 0) Object.assign(fields, { 'moe-cache-mib': opts.hotCacheMiB,
+          'moe-cache-cpu-share': (opts.hotCpuPercent / 100).toFixed(2) })
+      }
+      if (item.mmproj) {
+        fields.mmproj = join(files, item.mmproj)
+        if (opts.visionDevice === 'cpu') fields['no-mmproj-offload'] = true
+      }
       if (config.threads !== undefined) {
         if (!Number.isInteger(config.threads) || config.threads < 1 || config.threads > 128) throw new Error('Invalid threads')
         Object.assign(fields, { threads: config.threads, 'threads-batch': config.threads })
@@ -210,6 +260,7 @@ export function apply(ctx, config = {}) {
   async function start() {
     if (await serviceState() !== 'stopped') throw fault(409, '本地端口已被占用。')
     await access(binary, constants.X_OK)
+    liveOverride = null
     await writePreset(await settings())
     const credentials = ctx.get?.('credentials')
     if (!credentials) throw new Error('DSH credentials service is required.')
@@ -253,7 +304,7 @@ export function apply(ctx, config = {}) {
     if (!pid) throw fault(409, '只停止由插件启动的 llama.cpp。')
     process.kill(pid, 'SIGTERM')
     for (let i = 0; i < 80; i++) {
-      if (!await owner()) { await unlink(pidPath).catch(() => {}); return }
+      if (!await owner()) { liveOverride = null; await unlink(pidPath).catch(() => {}); return }
       await sleep(250)
     }
     throw new Error('Router is still shutting down.')
@@ -269,17 +320,22 @@ export function apply(ctx, config = {}) {
     if (!Array.isArray(response.data)) throw new Error('Invalid router state.')
     return response.data
   }
-  async function preload(item) {
+  async function waitUnloaded(item) {
+    for (let i = 0; i < 75; i++) {
+      const state = statusOf(await list(), item.model)
+      if (!state || !['loaded', 'loading', 'sleeping'].includes(state.value)) return
+      await sleep(200)
+    }
+    throw fault(502, '模型未能卸载，请稍后重试。')
+  }
+  async function preload(item, force = false) {
     if (!await installed(item)) throw fault(409, '模型文件不完整。')
     let state = statusOf(await list(), item.model)
-    if (state?.value === 'loaded') return
-    // An idle model may have gone to sleep. Wake it without generating user content.
-    if (state?.value === 'sleeping') {
+    if (state?.value === 'loaded' && !force) return
+    // Wake sleeping models and recycle a worker if its startup settings changed.
+    if (state?.value === 'sleeping' || (force && ['loaded', 'loading'].includes(state?.value))) {
       await api('/models/unload', { model: routerId(item.model) }, 30000)
-      for (let i = 0; i < 75; i++) {
-        if (statusOf(await list(), item.model)?.value === 'unloaded') break
-        await sleep(200)
-      }
+      await waitUnloaded(item)
       state = statusOf(await list(), item.model)
     }
     if (state?.value !== 'loading') await api('/models/load', { model: routerId(item.model) }, 150000)
@@ -291,20 +347,46 @@ export function apply(ctx, config = {}) {
     }
     throw fault(502, '模型加载超时，请检查 llama.cpp 日志。')
   }
-  async function save(item, updates) {
+  async function configure(item, updates, { saveDefault, load }) {
     if (!await installed(item)) throw fault(409, '模型文件不完整。')
+    const state = await serviceState()
+    if (state === 'external') throw fault(409, '端口由其他服务占用。')
+    if (state !== 'managed') liveOverride = null
     const old = await settings()
+    const previousOverride = liveOverride
     const before = effective(item, old)
     const value = { ...before, ...updates }
-    if (before.numCtx === value.numCtx && before.mtp === value.mtp) return value
-    const next = { ...old, [item.model]: value }
+    const previous = previousOverride?.model === item.model ? previousOverride.value : before
+    const next = saveDefault ? { ...old, [item.model]: value } : old
+    let override = previousOverride
+    if (load) override = saveDefault || sameOptions(value, before) ? null : { model: item.model, value }
+    else if (saveDefault && !previousOverride && state === 'managed' && !sameOptions(before, value)) {
+      const entry = statusOf(await list(), item.model)
+      if (['loading', 'loaded', 'sleeping'].includes(entry?.value)) override = { model: item.model, value: before }
+    }
+    const writeSettings = () => atomic(settingsPath, JSON.stringify(next, null, 2) + '\n')
+    if (state === 'stopped') {
+      if (!load) {
+        await mkdir(stateDir, { recursive: true, mode: 0o700 })
+        await writeSettings()
+        return { value }
+      }
+      await start()
+    }
     try {
-      await writePreset(next)
-      await list(true)
-      await atomic(settingsPath, JSON.stringify(next, null, 2) + '\n')
-      return value
+      if (saveDefault || load) {
+        await writePreset(next, override)
+        await list(true)
+      }
+      if (load) {
+        try { await preload(item, !sameOptions(previous, value)) }
+        catch (error) { throw fault(502, '未能用这组参数加载模型。请减少显存占用或查看 llama.cpp 日志。') }
+      }
+      if (saveDefault) await writeSettings()
+      liveOverride = override
+      return { value }
     } catch (error) {
-      await writePreset(old)
+      await writePreset(old, previousOverride).catch(() => {})
       await list(true).catch(() => {})
       throw error
     }
@@ -345,7 +427,11 @@ export function apply(ctx, config = {}) {
       return { model: item.model, displayName: item.displayName, installed: present,
         registered: Boolean(routerState), canLoad: present && service !== 'external',
         loaded: routerState?.value === 'loaded', supportsMtp: item.supportsMtp === true,
-        settings: service === 'managed' && present ? effective(item, localSettings) : null, settingsError: false }
+        supportsVision: Boolean(item.mmproj), supportsExperts: item.expertOffload === true,
+        expertLayers: item.expertLayers ?? 0, kvTypes: KV_TYPES,
+        settings: present ? effective(item, localSettings) : null,
+        temporary: service === 'managed' && liveOverride?.model === item.model &&
+          !sameOptions(liveOverride.value, effective(item, localSettings)), settingsError: false }
     })) }
   })
   route('/toggle', 'POST', async req => {
@@ -358,28 +444,20 @@ export function apply(ctx, config = {}) {
   route('/settings', 'POST', async req => {
     const body = await bodyOf(req)
     const item = lookup(body.model)
-    const has = key => Object.hasOwn(body, key)
-    if (Object.keys(body).some(key => !['model', 'numCtx', 'mtp', 'load'].includes(key)) ||
-        (!has('numCtx') && !has('mtp')) || (has('numCtx') && !CTX.includes(body.numCtx)) ||
-        (has('mtp') && (!item.supportsMtp || ![0, 1].includes(body.mtp))) ||
-        (has('load') && typeof body.load !== 'boolean')) throw fault(400, '无效的模型设置。')
-    await getManaged()
-    const saved = await save(item, { ...(has('numCtx') ? { numCtx: body.numCtx } : {}), ...(has('mtp') ? { mtp: body.mtp } : {}) })
-    if (body.load) {
-      try { await preload(item) } catch {
-        return { model: item.model, settings: saved, settingsSaved: true, message: '参数已保存，但模型加载失败。可直接重试加载。' }
-      }
+    const { model, load = false, saveDefault = true, ...updates } = body
+    if (typeof load !== 'boolean' || typeof saveDefault !== 'boolean' || (!saveDefault && !load) ||
+        !Object.keys(updates).length ||
+        Object.entries(updates).some(([key, value]) => !validOption(item, key, value))) {
+      throw fault(400, '无效的模型设置。')
     }
-    return { model: item.model, settings: saved, loaded: body.load === true }
+    const { value } = await configure(item, updates, { saveDefault, load })
+    return { model, settings: value, loaded: load, saved: saveDefault }
   })
   route('/load', 'POST', async req => {
     const body = await bodyOf(req)
     if (Object.keys(body).some(key => key !== 'model')) throw fault(400, '无效的加载请求。')
     const item = lookup(body.model)
-    if (!await installed(item)) throw fault(409, '模型文件不完整。')
-    if (await serviceState() === 'stopped') await start()
-    await getManaged()
-    await preload(item)
+    await configure(item, {}, { saveDefault: false, load: true })
     return { model: item.model, service: { state: 'managed', busy: false } }
   })
   route('/imports', 'GET', async () => ({

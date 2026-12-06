@@ -14,22 +14,27 @@ to its new endpoint. The old Ollama paths no longer drive this plugin.
 Existing chat provider/model IDs can stay unchanged if they still point to
 the correct local endpoint and matching model aliases.
 
-## What stays the same
+## Model loading and advanced options
 
-- Open the header control and select an installed model without loading it.
-- **仅启动 llama.cpp** starts only the router. Then edit context/MTP and
-  choose **仅保存参数** or **保存并加载**. Existing generation can be
-  interrupted if its own model is unloaded to apply changed settings.
-- The context slider offers 32K, 64K, 128K, 256K, and 512K. These are
-  requested limits, not a statement that all models fit at every setting.
-  A new tag retains its configured size, even if the size is not one of
-  these five choices, until you move the slider.
-- MTP remains opt-in per model (`supportsMtp: true`). On maps to native
-  `draft-mtp` at depth 1; off maps to `none`. Only enable it for a compatible
-  GGUF with an MTP head.
-- Choose your chat model in DSH as before. The local router can autoload
-  the requested model and manages one model at a time. Idle models sleep
-  after five minutes. Light/dark styling and the controls are unchanged.
+- Select a model in the header control, then expand **高级选项**. The
+  panel works before starting the router. **仅启动 llama.cpp** still
+  starts the router without loading weights.
+- Set context (32K–512K) and KV cache storage type independently of GGUF
+  weight quantization. A tag retains its configured size until edited,
+  even if that size is not a slider stop. A selected size is a request,
+  not a guarantee it fits on the device.
+- For a compatible GGUF, enable MTP and set its draft depth. Vision tags
+  can place the projector on CPU or GPU. MoE tags can leave experts on
+  CPU, pin the routed experts of a model's last few blocks in VRAM, or
+  cache hot experts dynamically. Both can be enabled, but consume VRAM
+  independently. Whole-layer placement is a separate mode.
+- **应用并加载** applies the edited settings. The checkbox **保存为此模型的默认设置**
+  makes them the model's default; leave it unchecked for a temporary
+  load. Explicitly loading the model with no edits uses its saved
+  defaults. Saving only does not restart a loaded model; selecting
+  **应用并重新加载** can interrupt that model's current generation.
+- The chat model picker is unchanged. The router manages one model at a
+  time and idle models sleep after five minutes.
 
 ## Set up a managed root (Linux / WSL)
 
@@ -60,8 +65,11 @@ the correct local endpoint and matching model aliases.
         mmproj: qwen4/mmproj.gguf
         numCtx: 131072
         expertOffload: true
+        expertLayers: 40
         supportsMtp: true
-        mtp: 0
+        mtp: 1
+        hotCacheMiB: 768
+        hotCpuPercent: 90
 - id: llm-pi-ai
   name: "@deepseek-ai/dsh-llm-pi-ai"
   config:
@@ -92,10 +100,12 @@ its workers externally. The UI can only operate on approved local models and
 fixed parameter options. The router runs offline, and the plugin only stops
 a process it started. Routine logs live in `root/run/llama-server.log`.
 
-For MoE tags, set `expertOffload: true` to keep routed experts on CPU and
-place the other layers on GPU; don't set it on a dense model. The Qwen4
-n-gram table can be read on demand from mapped files, and vision projectors
-run on CPU. The model settings and router preset live under `root/run`.
+For MoE tags, set `expertOffload: true` to enable expert placement; do not
+set it on a dense model. Set `expertLayers` to the size of the main
+model's block range (exclude trailing MTP blocks) to enable pinning the
+last few blocks' routed experts. The Qwen4 n-gram table can be read on
+demand from mapped files. The model settings and router preset live under
+`root/run`.
 The optional `models` import list accepts entries with `model`,
 `displayName`, and an approved `fileName` (a GGUF basename in `importRoot`).
 Import does not download anything. DSH still needs a matching provider entry

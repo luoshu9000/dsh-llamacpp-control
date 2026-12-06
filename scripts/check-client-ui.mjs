@@ -6,7 +6,9 @@ let sent
 const model = {
   model: 'qwen4:test', displayName: 'Qwen4', installed: true, registered: true,
   canLoad: true, loaded: false, supportsMtp: true, settingsError: false,
-  settings: { numCtx: 65536, mtp: 0 },
+  supportsVision: true, supportsExperts: true, expertLayers: 40, kvTypes: ['q5_1', 'q8_0'],
+  settings: { numCtx: 65536, mtp: 1, kvType: 'q5_1', visionDevice: 'cpu', placement: 'experts',
+    gpuLayers: 0, expertGpuLayers: 0, hotCacheMiB: 768, hotCpuPercent: 90 },
 }
 const realWindow = globalThis.window
 const realFetch = globalThis.fetch
@@ -54,41 +56,43 @@ try {
   assert.ok(tree.some(node => node.props.role === 'dialog' && node.props['aria-modal'] === true))
   assert.ok(tree.some(node => node.type === 'input' && node.props.type === 'range' && node.props.max === 4))
   assert.ok(tree.some(node => node.type === 'input' && node.props.role === 'switch' && !node.props.disabled))
-  store.set({ ...store.getSnapshot(), service: 'stopped', models: [{ ...model, registered: false, settings: null }] })
+  store.set({ ...store.getSnapshot(), service: 'stopped', models: [{ ...model, registered: false }] })
   const renderDialog = () => flatten(render(createElement(slotRegistration.Component, {
     ...props, useLlamaCppControl: selector => selector(store.getSnapshot()),
   })))
   const button = (label) => renderDialog().find(node => node.type === 'button' && node.children.includes(label))
   assert.equal(button('仅启动 llama.cpp').props.disabled, false)
-  assert.ok(renderDialog().some(node => node.type === 'input' && node.props.type === 'range' && node.props.disabled))
+  assert.ok(renderDialog().some(node => node.type === 'summary' && node.children.includes('高级选项 ')))
+  assert.ok(renderDialog().some(node => node.type === 'input' && node.props.type === 'range' && !node.props.disabled))
   const calls = []
   globalThis.fetch = async (url, options) => {
     calls.push(url)
-    if (url === '/llamacpp-control/toggle') return Response.json({ service: { state: 'managed' } })
     if (url === '/llamacpp-control/settings') {
       sent = JSON.parse(options.body)
-      return Response.json({ settings: { numCtx: 131072, mtp: 1 } })
+      return Response.json({ loaded: sent.load, saved: sent.saveDefault })
     }
     if (url === '/llamacpp-control/models') return Response.json({ service: { state: 'managed' }, models: [model] })
-    throw new Error(`Unexpected URL: ${url}`)
+    throw new Error('Unexpected URL: ' + url)
   }
-  await button('仅启动 llama.cpp').props.onClick()
-  assert.deepEqual(calls, ['/llamacpp-control/toggle', '/llamacpp-control/models'])
-  assert.ok(renderDialog().some(node => node.type === 'input' && node.props.type === 'range' && !node.props.disabled))
-  props.chooseContext(2)
-  props.chooseMtp(true)
-  await button('仅保存参数').props.onClick()
-  assert.deepEqual(sent, { model: model.model, numCtx: 131072, mtp: 1 })
-  props.chooseContext(2)
-  props.chooseMtp(true)
-  await button('保存并加载').props.onClick()
-  assert.deepEqual(sent, { model: model.model, numCtx: 131072, mtp: 1, load: true })
-  assert.ok(!calls.includes('/llamacpp-control/load'))
-  store.set({ ...store.getSnapshot(), models: [{ ...model, supportsMtp: false }], dialogOwner: 'session' })
-  tree = flatten(render(createElement(slotRegistration.Component, {
-    ...props, useLlamaCppControl: selector => selector(store.getSnapshot()),
-  })))
-  assert.ok(tree.some(node => node.type === 'input' && node.props.role === 'switch' && node.props.disabled))
+  props.setOption('hotCacheMiB', 1024)
+  await button('应用并加载').props.onClick()
+  assert.deepEqual(sent, { model: model.model, hotCacheMiB: 1024, saveDefault: false, load: true })
+  props.setOption('numCtx', 131072)
+  props.setOption('mtp', 2)
+  props.setSaveDefault(true)
+  await button('仅保存默认参数').props.onClick()
+  assert.deepEqual(sent, { model: model.model, numCtx: 131072, mtp: 2, saveDefault: true, load: false })
+  props.setOption('expertGpuLayers', 41)
+  assert.equal(button('应用并加载').props.disabled, true)
+  props.setOption('expertGpuLayers', 2)
+  store.set({ ...store.getSnapshot(), models: [{ ...model, loaded: true }], dialogOwner: 'session' })
+  await button('应用并重新加载').props.onClick()
+  assert.deepEqual(sent, { model: model.model, expertGpuLayers: 2, saveDefault: false, load: true })
+  store.set({ ...store.getSnapshot(), models: [{ ...model, supportsMtp: false, supportsVision: false, supportsExperts: false,
+    settings: { ...model.settings, placement: 'auto' } }], dialogOwner: 'session' })
+  tree = renderDialog()
+  assert.ok(!tree.some(node => node.type === 'input' && node.props.role === 'switch'))
+  assert.ok(!tree.some(node => node.type === 'option' && node.props.value === 'experts'))
   console.log('DSH client render, theme, accessibility, disabled MTP, and settings payload checks passed.')
 } finally {
   globalThis.window = realWindow

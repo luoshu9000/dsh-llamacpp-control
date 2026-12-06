@@ -16,7 +16,7 @@ try {
   await once(server, 'listening')
   const port = server.address().port
   const gguf = { model: 'qwen4:test', displayName: 'Qwen', modelFile: 'dir/first.gguf', extraShards: ['dir/second.gguf'],
-    mmproj: 'dir/mmproj.gguf', numCtx: 131072, mtp: 1, supportsMtp: true, expertOffload: true }
+    mmproj: 'dir/mmproj.gguf', numCtx: 131072, mtp: 1, supportsMtp: true, expertOffload: true, expertLayers: 40, hotCacheMiB: 768 }
   const dense = { model: 'dense:q4', displayName: 'Dense', modelFile: 'dense.gguf' }
   assert.throws(() => apply(context, { root: tmp, localModels: [{ ...gguf, modelFile: '../first.gguf' }] }), /relative GGUF/)
   assert.throws(() => apply(context, { root: tmp, localModels: [{ ...gguf, supportsMtp: false }] }), /default/)
@@ -55,13 +55,26 @@ try {
   r = await dispatch('models')
   assert.equal(r.body.models[0].canLoad, true)
   assert.equal(r.body.models[0].loaded, false)
+  assert.equal(r.body.models[0].settings.hotCacheMiB, 768)
+  assert.equal(r.body.models[0].settings.visionDevice, 'cpu')
+  assert.equal(r.body.models[0].expertLayers, 40)
   for (const numCtx of [32768, 65536, 131072, 262144, 524288]) {
-    assert.equal((await dispatch('settings', { model: gguf.model, numCtx, mtp: 1 })).statusCode, 409)
+    const saved = await dispatch('settings', { model: gguf.model, numCtx, mtp: 1, saveDefault: true })
+    assert.equal(saved.statusCode, 200)
+    assert.equal(saved.body.loaded, false)
+    assert.equal(saved.body.settings.numCtx, numCtx)
+    assert.equal((await dispatch('models')).body.service.state, 'stopped')
   }
-  for (const args of [{ mtp: 2 }, { mtp: true }, { numCtx: '65536' }, { numCtx: 65536, load: 'true' }, { numCtx: 65536, path: '/tmp/no' }]) {
+  for (const args of [{ mtp: 9 }, { mtp: true }, { expertGpuLayers: 41 }, { hotCpuPercent: 101 }, { hotCacheMiB: -1 }, { gpuLayers: 1.5 }, { saveDefault: false }, { kvType: 'nvfp4' }, { placement: 'arbitrary' }, { numCtx: '65536' }, { numCtx: 65536, load: 'true' }, { numCtx: 65536, path: '/tmp/no' }]) {
     assert.equal((await dispatch('settings', { model: gguf.model, ...args })).statusCode, 400)
   }
-  assert.equal((await dispatch('settings', { model: dense.model, mtp: 1 })).statusCode, 400)
+  for (const fields of [{ mtp: 1 }, { placement: 'experts' }, { hotCacheMiB: 768 }, { visionDevice: 'gpu' }]) {
+    assert.equal((await dispatch('settings', { model: dense.model, ...fields })).statusCode, 400)
+  }
+  const stored = JSON.parse(await readFile(join(root, 'run/settings.json'), 'utf8'))
+  assert.equal(stored[gguf.model].numCtx, 524288)
+  assert.equal(stored[gguf.model].hotCacheMiB, 768)
+  assert.equal(stored[dense.model], undefined)
   assert.equal((await dispatch('import', { fileName: '../outside.gguf' })).statusCode, 400)
   assert.equal((await dispatch('imports')).body.models[0].bytes, 8)
   assert.equal((await dispatch('import', { fileName: 'added.gguf' })).statusCode, 200)
