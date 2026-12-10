@@ -295,6 +295,12 @@ export function apply(ctx, config = {}) {
       throw new Error('Router startup timed out.')
     } catch (error) {
       child?.kill('SIGTERM')
+      // Wait up to 5s for the child to exit before removing the pid file,
+      // otherwise the next start sees the port still held and reports 409.
+      for (let i = 0; i < 20; i++) {
+        if (!await owner()) break
+        await sleep(250)
+      }
       await unlink(pidPath).catch(() => {})
       throw error
     } finally { await log.close() }
@@ -307,7 +313,13 @@ export function apply(ctx, config = {}) {
       if (!await owner()) { liveOverride = null; await unlink(pidPath).catch(() => {}); return }
       await sleep(250)
     }
-    throw new Error('Router is still shutting down.')
+    // SIGTERM was ignored: escalate to SIGKILL so the UI is not stuck.
+    try { process.kill(pid, 'SIGKILL') } catch {}
+    for (let i = 0; i < 20; i++) {
+      if (!await owner()) { liveOverride = null; await unlink(pidPath).catch(() => {}); return }
+      await sleep(250)
+    }
+    throw new Error('Router is still shutting down (pid ' + pid + '). Please stop it manually: kill -9 ' + pid)
   }
   function lookup(id) {
     const item = models.find(item => item.model === id)
