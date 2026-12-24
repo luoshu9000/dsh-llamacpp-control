@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
-import { apply } from '../index.js'
+import { applyLocal as apply } from '../index.js'
 
 const tmp = await mkdtemp(join(tmpdir(), 'llama-control-test-'))
 const routes = new Map()
@@ -65,12 +65,24 @@ try {
     assert.equal(saved.body.settings.numCtx, numCtx)
     assert.equal((await dispatch('models')).body.service.state, 'stopped')
   }
-  for (const args of [{ mtp: 9 }, { mtp: true }, { expertGpuLayers: 41 }, { hotCpuPercent: 101 }, { hotCacheMiB: -1 }, { gpuLayers: 1.5 }, { saveDefault: false }, { kvType: 'nvfp4' }, { placement: 'arbitrary' }, { numCtx: '65536' }, { numCtx: 65536, load: 'true' }, { numCtx: 65536, path: '/tmp/no' }]) {
+  for (const args of [{ mtp: 9 }, { mtp: true }, { expertGpuLayers: 41 }, { hotCpuPercent: 101 }, { hotCacheMiB: -1 }, { cacheFit: 'yes' }, { loadMode: 'bad' }, { gpuLayers: 1.5 }, { saveDefault: false }, { kvType: 'nvfp4' }, { placement: 'arbitrary' }, { numCtx: '65536' }, { numCtx: 65536, load: 'true' }, { numCtx: 65536, path: '/tmp/no' }]) {
     assert.equal((await dispatch('settings', { model: gguf.model, ...args })).statusCode, 400)
   }
-  for (const fields of [{ mtp: 1 }, { placement: 'experts' }, { hotCacheMiB: 768 }, { visionDevice: 'gpu' }]) {
+  for (const fields of [{ mtp: 1 }, { placement: 'experts' }, { hotCacheMiB: 768 }, { cacheFit: true }, { loadMode: 'none' }, { visionDevice: 'gpu' }]) {
     assert.equal((await dispatch('settings', { model: dense.model, ...fields })).statusCode, 400)
   }
+  assert.equal((await dispatch('settings', { model: gguf.model, cacheFit: true })).statusCode, 409)
+  assert.equal((await dispatch('settings', { model: gguf.model, loadMode: 'none' })).statusCode, 200)
+  assert.equal((await dispatch('settings', { model: gguf.model, loadMode: 'mmap' })).statusCode, 200)
+  await mkdir(join(root, 'runtime'))
+  await writeFile(join(root, 'runtime/llama-server'), '#!/bin/sh\nprintf -- "--moe-cache-fit supports automatic cache\\n"\n', { mode: 0o700 })
+  assert.equal((await dispatch('models')).body.models[0].supportsCacheFit, true)
+  assert.equal((await dispatch('models')).body.models[1].supportsCacheFit, false)
+  const fitSaved = await dispatch('settings', { model: gguf.model, cacheFit: true, loadMode: 'none', hotCpuPercent: 0 })
+  assert.equal(fitSaved.statusCode, 200)
+  assert.equal(fitSaved.body.settings.cacheFit, true)
+  assert.equal(fitSaved.body.settings.loadMode, 'none')
+  assert.equal((await dispatch('settings', { model: gguf.model, cacheFit: false, loadMode: 'mmap', hotCpuPercent: 90 })).statusCode, 200)
   const stored = JSON.parse(await readFile(join(root, 'run/settings.json'), 'utf8'))
   assert.equal(stored[gguf.model].numCtx, 524288)
   assert.equal(stored[gguf.model].hotCacheMiB, 768)

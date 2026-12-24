@@ -8,7 +8,7 @@ const model = {
   canLoad: true, loaded: false, supportsMtp: true, settingsError: false,
   supportsVision: true, supportsExperts: true, expertLayers: 40, kvTypes: ['q5_1', 'q8_0'],
   settings: { numCtx: 65536, mtp: 1, kvType: 'q5_1', visionDevice: 'cpu', placement: 'experts',
-    gpuLayers: 0, expertGpuLayers: 0, hotCacheMiB: 768, hotCpuPercent: 90 },
+    gpuLayers: 0, expertGpuLayers: 0, hotCacheMiB: 768, hotCpuPercent: 90, cacheFit: false, loadMode: 'mmap' },
 }
 const realWindow = globalThis.window
 const realFetch = globalThis.fetch
@@ -96,7 +96,31 @@ try {
   tree = renderDialog()
   assert.ok(!tree.some(node => node.type === 'input' && node.props.role === 'switch'))
   assert.ok(!tree.some(node => node.type === 'option' && node.props.value === 'experts'))
-  console.log('DSH client render, theme, accessibility, disabled MTP, and settings payload checks passed.')
+  store.set({ ...store.getSnapshot(), models: [{ ...model, supportsCacheFit: true }], selected: model.model, dialogOwner: 'session' })
+  props.setOption('cacheFit', true)
+  props.setOption('loadMode', 'none')
+  props.setOption('hotCpuPercent', 0)
+  props.setSaveDefault(true)
+  assert.ok(renderDialog().some(node => node.type === 'input' && node.props['aria-label'] === '自动适配专家缓存' && node.props.checked))
+  assert.ok(!renderDialog().some(node => node.type === 'input' && node.props['aria-label'] === '热专家缓存'))
+  await button('仅保存默认参数').props.onClick()
+  assert.deepEqual(sent, { model: model.model, cacheFit: true, loadMode: 'none', hotCpuPercent: 0, saveDefault: true, load: false })
+  // A failed background poll must not leave a stale red banner after recovery.
+  globalThis.fetch = async () => { throw new Error('transient connection error') }
+  await props.open('session', { focus() {} })
+  assert.equal(store.getSnapshot().service, 'unknown')
+  assert.equal(store.getSnapshot().connectionError, true)
+  assert.ok(renderDialog().some(node => node.type === 'p' && node.children.some(s => typeof s === 'string' && s.includes('正在自动重连'))))
+  assert.equal(button('加载模型').props.disabled, true)
+  store.set({ ...store.getSnapshot(), message: '保留真实操作提示', error: true })
+  globalThis.fetch = async () => Response.json({ service: { state: 'stopped' }, models: [{ ...model, state: 'unloaded' }] })
+  // Simulate the next poll via a temporary failed operation's finally refresh.
+  await props.open('session', { focus() {} })
+  assert.equal(store.getSnapshot().connectionError, false)
+  assert.equal(store.getSnapshot().service, 'stopped')
+  assert.ok(!renderDialog().some(node => node.type === 'p' && node.children.some(s => typeof s === 'string' && s.includes('正在自动重连'))))
+  assert.equal(button('启动并加载').props.disabled, false)
+  console.log('DSH client render, theme, accessibility, settings and connection recovery checks passed.')
 } finally {
   globalThis.window = realWindow
   globalThis.fetch = realFetch

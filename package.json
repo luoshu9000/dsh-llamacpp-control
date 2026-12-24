@@ -1,7 +1,7 @@
 {
   "name": "dsh-llamacpp-control",
-  "version": "0.3.0-alpha.2",
-  "description": "A protected DSH Web header control for a managed local llama.cpp service.",
+  "version": "0.4.0-alpha.3",
+  "description": "A synchronized DSH Web and Windows Desktop control for a managed WSL llama.cpp service.",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -13,10 +13,14 @@
   "files": [
     "index.js",
     "lib/client.js",
+    "lib/lifecycle.js",
     "cordis.patch.yml",
     "README.md",
     "LICENSE",
-    "package.json"
+    "package.json",
+    "bridge-server.js",
+    "bridge-client.js",
+    "lib/bridge-plugin.js"
   ],
   "dsh": {
     "bundle": {
@@ -32,6 +36,6 @@
   "scripts": {
     "build": "node scripts/build-client.mjs",
     "check": "node scripts/check-client-artifact.mjs",
-    "test": "npm run build && npm run check && node scripts/check-host.mjs && node scripts/check-client-ui.mjs"
+    "test": "npm run build && npm run check && node scripts/check-host.mjs && node scripts/check-client-ui.mjs && node scripts/check-lifecycle.mjs && node scripts/check-bridge.mjs"
   }
 }
