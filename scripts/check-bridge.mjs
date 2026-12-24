@@ -32,6 +32,20 @@ try {
  assert.equal((await call('settings',{model:'fixture:q4',numCtx:131072,saveDefault:true,load:false,expectedRevision:rev})).status,409)
  const restored=await call('settings',{model:'fixture:q4',numCtx:32768,saveDefault:true,load:false,expectedRevision:second.body.models[0].settingsRevision})
  assert.equal(restored.status,200);assert.equal((await call('models')).body.models[0].settings.numCtx,32768)
+ // Independent concurrent clients contend for the same revision. Only one
+ // can commit; stale writes never overwrite it. Vary both desired settings.
+ const sizes=[32768,65536,131072,262144,524288]
+ for (let i=0;i<16;i++) {
+  const before=(await call('models')).body.models[0]
+  const choices=sizes.filter(n=>n!==before.settings.numCtx)
+  const changes=[choices[i%choices.length],choices[(i+1)%choices.length]]
+  const results=await Promise.all(changes.map(numCtx=>call('settings',{model:'fixture:q4',numCtx,saveDefault:true,load:false,expectedRevision:before.settingsRevision})))
+  assert.deepEqual(results.map(r=>r.status).sort(),[200,409])
+  const winner=changes[results.findIndex(r=>r.status===200)]
+  const after=await call('models')
+  assert.equal(after.body.models[0].settings.numCtx,winner)
+  assert.equal(after.body.service.state,'stopped')
+ }
  assert.equal((await call('bad')).status,404)
  console.log('Shared backend: independent clients, default synchronization, stale version rejection, restoration and route allowlist passed.')
 } finally {

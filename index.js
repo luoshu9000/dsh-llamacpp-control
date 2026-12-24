@@ -1,57 +1,20 @@
 import { spawn, execFile } from 'node:child_process'
 import { createConnection } from 'node:net'
-import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import { access, constants, copyFile, link, mkdir, open, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { createHash, randomBytes } from 'node:crypto'
+import { access, constants, copyFile, link, mkdir, open, readFile, realpath, rename, stat, unlink } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, sep } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { createLifecycle } from './lib/lifecycle.js'
 import { applyBridge } from './lib/bridge-plugin.js'
+import { modelPreset } from './lib/model-preset.js'
+import { atomic, bodyOf, fault, send, register } from './lib/common.js'
+import { KV_TYPES, MODEL_KEYS, integer, sameOptions, defaults, validOption, validCombination, effectiveOptions as effective } from './lib/model-options.js'
 
 // Match the DSH profile entry, client module, and HTTP namespace.
 export const name = 'llamacpp-control'
 export const inject = ['webServer', 'credentials']
-const PREFIX = '/llamacpp-control'
 const routerId = id => 'dsh-' + createHash('sha256').update(id).digest('hex').slice(0, 24)
-const CTX = [32768, 65536, 131072, 262144, 524288]
-const KV_TYPES = ['q5_1', 'q8_0', 'q4_0', 'f16']
-const MODEL_KEYS = ['numCtx', 'kvType', 'mtp', 'visionDevice', 'placement', 'gpuLayers', 'expertGpuLayers', 'hotCacheMiB', 'hotCpuPercent', 'cacheFit', 'loadMode']
-const sameOptions = (a, b) => MODEL_KEYS.every(key => a[key] === b[key])
-const integer = (value, min, max) => Number.isInteger(value) && value >= min && value <= max
-
-function defaults(item) {
-  return { numCtx: item.numCtx, kvType: 'q5_1', mtp: item.mtp, visionDevice: 'cpu',
-    placement: item.expertOffload ? 'experts' : 'auto', gpuLayers: 0, expertGpuLayers: 0,
-    hotCacheMiB: item.hotCacheMiB ?? 0, hotCpuPercent: item.hotCpuPercent ?? 90,
-    cacheFit: item.cacheFit ?? false, loadMode: item.loadMode ?? 'mmap' }
-}
-
-function validOption(item, key, value) {
-  switch (key) {
-    case 'numCtx': return CTX.includes(value) || value === item.numCtx
-    case 'kvType': return KV_TYPES.includes(value)
-    case 'mtp': return integer(value, 0, item.supportsMtp ? 8 : 0)
-    case 'visionDevice': return value === 'cpu' || (Boolean(item.mmproj) && value === 'gpu')
-    case 'placement': return ['auto', 'layers'].includes(value) || (item.expertOffload && value === 'experts')
-    case 'gpuLayers': return integer(value, 0, 999)
-    case 'expertGpuLayers': return integer(value, 0, item.expertLayers ?? 0)
-    case 'hotCacheMiB': return integer(value, 0, item.expertOffload ? 65536 : 0)
-    case 'hotCpuPercent': return integer(value, 0, 100)
-    case 'cacheFit': return typeof value === 'boolean' && (!value || item.expertOffload === true)
-    case 'loadMode': return value === 'mmap' || (item.expertOffload === true && ['auto', 'none', 'dio'].includes(value))
-    default: return false
-  }
-}
-
-function expertCpuPattern(total, onGpu) {
-  // Offload routed experts only, leaving non-expert tensors and MTP placement unchanged.
-  const first = total - onGpu
-  // Protect extra blocks (e.g. MTP) if the configured count excludes them.
-  // A negative lookahead is supported by llama.cpp's ECMAScript tensor regex.
-  const gpu = Array.from({ length: onGpu }, (_, i) => first + i).join('|')
-  return '^blk\\.(?!(?:' + gpu + ')\\.)[0-9]+\\.ffn_.*_exps.*=CPU'
-}
-
 const VALID_ID = /^[A-Za-z0-9_.:/-]+$/
 const REL = /^([A-Za-z0-9_. -]+\/)*[A-Za-z0-9_. -]+\.gguf$/i
 const inside = (root, path) => path.startsWith(root + sep)
@@ -77,7 +40,7 @@ function normalize(config) {
       return { ...item, importFile: file, modelFile: item.modelFile ?? file }
     }),
   ].map(item => {
-    if (!VALID_ID.test(item.model ?? '') || seen.has(item.model) || typeof item.displayName !== 'string') {
+    if (typeof item.model !== 'string' || !VALID_ID.test(item.model) || seen.has(item.model) || typeof item.displayName !== 'string') {
       throw new Error('Models require unique IDs and display names.')
     }
     seen.add(item.model)
@@ -91,9 +54,14 @@ function normalize(config) {
     if (!validOption(item, 'hotCacheMiB', item.hotCacheMiB ?? 0) ||
         !validOption(item, 'hotCpuPercent', item.hotCpuPercent ?? 90) ||
         !validOption(item, 'cacheFit', item.cacheFit ?? false) || !validOption(item, 'loadMode', item.loadMode ?? 'mmap')) throw new Error('Invalid default hot expert cache settings.')
+    for (const key of ['batchSize', 'ubatchSize', 'draftUbatch']) if (!validOption(item, key, item[key] ?? 0)) throw new Error('Invalid default batch settings.')
+    if (!validCombination(defaults(item))) throw new Error('Invalid default batch combination.')
+    if (!validOption(item,'draftKvType',item.draftKvType??'f16')) throw new Error('Invalid default draft KV precision.')
+    if (!validOption(item,'draftMode',item.draftMode??'mtp') || !validOption(item,'dflashDepth',defaults(item).dflashDepth)) throw new Error('Invalid DFlash draft settings.')
     if (item.extraShards !== undefined && !Array.isArray(item.extraShards)) throw new Error('Invalid split GGUF list.')
     return { ...item, numCtx, mtp, modelFile: relativeGguf(item.modelFile),
       mmproj: item.mmproj === undefined ? undefined : relativeGguf(item.mmproj),
+      dflashDraft: item.dflashDraft === undefined ? undefined : relativeGguf(item.dflashDraft),
       extraShards: (item.extraShards ?? []).map(relativeGguf) }
   })
 }
@@ -110,14 +78,6 @@ async function modelFile(root, file) {
       return bytesRead === 4 && magic.toString() === 'GGUF' ? path : null
     } finally { await fd.close() }
   } catch { return null }
-}
-
-async function atomic(path, data) {
-  const temp = path + '.' + randomUUID()
-  try {
-    await writeFile(temp, data, { flag: 'wx', mode: 0o600 })
-    await rename(temp, path)
-  } finally { await unlink(temp).catch(() => {}) }
 }
 
 function tcpOpen(port) {
@@ -178,30 +138,6 @@ except Exception:
 finally:
     os.close(fd)
 `
-function send(res, status, payload) {
-  res.statusCode = status
-  res.setHeader('content-type', 'application/json; charset=utf-8')
-  res.setHeader('cache-control', 'no-store')
-  res.end(JSON.stringify(payload))
-}
-function fault(status, message) {
-  const error = new Error(message)
-  error.status = status
-  return error
-}
-async function bodyOf(req) {
-  let data = ''
-  for await (const chunk of req) {
-    data += chunk
-    if (data.length > 4096) throw fault(400, '请求太长。')
-  }
-  try {
-    const body = JSON.parse(data)
-    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('Invalid JSON')
-    return body
-  } catch { throw fault(400, '无效的请求。') }
-}
-
 export function apply(ctx, config = {}) {
   return applyBridge(ctx, config)
 }
@@ -232,18 +168,23 @@ export function applyLocal(ctx, config = {}) {
 
   // Detect the runtime capability, not a hard-coded build number; cache by binary identity.
   let featureProbe
-  async function supportsCacheFit() {
+  async function runtimeFeatures() {
     let info
-    try { info = await stat(binary) } catch { return false }
+    try { info = await stat(binary) } catch { return {cacheFit:false,dflash2:false} }
     const stamp = [info.ino, info.size, info.mtimeMs].join(':')
     if (featureProbe?.stamp === stamp) return featureProbe.promise
     const promise = new Promise(resolve => execFile(binary, ['--help'], {
       timeout: 7000, maxBuffer: 2 * 1024 * 1024,
       env: { ...process.env, LD_LIBRARY_PATH: runtime + ':/usr/lib/wsl/lib' },
-    }, (error, stdout, stderr) => resolve(!error && /--moe-cache-fit\s/.test(stdout + stderr))))
+    }, (error, stdout, stderr) => {
+      const help = stdout + stderr
+      resolve({cacheFit:!error && /--moe-cache-fit\s/.test(help),dflash2:!error && /\bdraft-dflash2\b/.test(help)})
+    }))
     featureProbe = { stamp, promise }
     return promise
   }
+  const supportsCacheFit = async () => (await runtimeFeatures()).cacheFit
+  const availableDflash = async (item, features) => Boolean(item.dflashDraft && (features ?? await runtimeFeatures()).dflash2 && await modelFile(files,item.dflashDraft))
 
   async function api(path, body, timeout = 8000) {
     const response = await fetch('http://127.0.0.1:' + port + path, {
@@ -328,14 +269,13 @@ async function readRecord() {
       const saved = JSON.parse(await readFile(activeOptionsPath, 'utf8'))
       const rec = await readRecord()
       const item = models.find(x => x.model === saved.override?.model)
-      if (sameRecord(rec, saved.record) && await inspect(rec) === 'owned' && item &&
-          MODEL_KEYS.every(k => validOption(item, k, saved.override.value?.[k]))) liveOverride = saved.override
+      const value = item && { ...defaults(item), ...saved.override?.value }
+      if (sameRecord(rec, saved.record) && await inspect(rec) === 'owned' && item && saved.override?.value &&
+          MODEL_KEYS.every(k => validOption(item, k, value[k])) && validCombination(value)) liveOverride = { model: item.model, value }
     } catch { /* no valid temporary state */ }
   }
   function hydrate() { return hydratePromise ??= hydrateOverride() }
-  function revisionOf(item, data) {
-    return createHash('sha256').update(JSON.stringify(effective(item, data))).digest('hex').slice(0, 24)
-  }
+  const revisionOf = options => createHash('sha256').update(JSON.stringify(options)).digest('hex').slice(0, 24)
   async function settings() {
     try {
       const data = JSON.parse(await readFile(settingsPath, 'utf8'))
@@ -345,12 +285,6 @@ async function readRecord() {
       if (error.code === 'ENOENT') return {}
       throw error
     }
-  }
-  function effective(item, data) {
-    const entry = Object.hasOwn(data, item.model) ? data[item.model] : {}
-    const opts = defaults(item)
-    for (const key of MODEL_KEYS) if (validOption(item, key, entry?.[key])) opts[key] = entry[key]
-    return opts
   }
   async function installed(item) {
     const all = await Promise.all([item.modelFile, ...item.extraShards, ...(item.mmproj ? [item.mmproj] : [])]
@@ -362,41 +296,10 @@ async function readRecord() {
     for (const item of models) {
       if (!await installed(item)) continue
       const opts = override?.model === item.model ? override.value : effective(item, data)
-      const fields = {
-        model: join(files, item.modelFile), alias: item.model, c: opts.numCtx,
-        parallel: 1, 'flash-attn': 'on', jinja: true, 'load-on-startup': false,
-        'load-mode': 'mmap', 'lazy-mode': 'on', 'cache-ram': 0,
-        'cache-type-k': opts.kvType, 'cache-type-v': opts.kvType,
-        'sleep-idle-seconds': 300,
-        'spec-type': opts.mtp ? 'draft-mtp' : 'none',
-      }
-      if (opts.mtp) fields['spec-draft-n-max'] = opts.mtp
-      if (opts.placement === 'layers') Object.assign(fields, { 'n-gpu-layers': opts.gpuLayers, fit: 'off' })
-      if (opts.placement === 'experts') {
-        if (opts.cacheFit && await supportsCacheFit()) {
-          // Unspecified expert placement, cache size and microbatches are chosen
-          // by llama.cpp. An explicit load mode or CPU share still constrains it.
-          Object.assign(fields, { 'moe-cache-fit': true, 'fit-target': 512,
-            'moe-cache-cpu-share': (opts.hotCpuPercent / 100).toFixed(2) })
-          if (opts.loadMode === 'auto') delete fields['load-mode']
-          else fields['load-mode'] = opts.loadMode
-        } else {
-          Object.assign(fields, { 'n-gpu-layers': 99, fit: 'off',
-            'load-mode': opts.cacheFit ? 'mmap' : opts.loadMode })
-          if (opts.expertGpuLayers > 0) fields['override-tensor'] = expertCpuPattern(item.expertLayers, opts.expertGpuLayers)
-          else fields['cpu-moe'] = true
-          if (opts.hotCacheMiB > 0) Object.assign(fields, { 'moe-cache-mib': opts.hotCacheMiB,
-            'moe-cache-cpu-share': (opts.hotCpuPercent / 100).toFixed(2) })
-        }
-      }
-      if (item.mmproj) {
-        fields.mmproj = join(files, item.mmproj)
-        if (opts.visionDevice === 'cpu') fields['no-mmproj-offload'] = true
-      }
-      if (config.threads !== undefined) {
-        if (!Number.isInteger(config.threads) || config.threads < 1 || config.threads > 128) throw new Error('Invalid threads')
-        Object.assign(fields, { threads: config.threads, 'threads-batch': config.threads })
-      }
+      // A missing optional drafter must not prevent the other models from
+      // registering, or silently run a different spec mode than requested.
+      if (opts.draftMode === 'dflash2' && !await availableDflash(item)) continue
+      const fields = modelPreset(item, opts, files, config.threads, opts.cacheFit && await supportsCacheFit())
       lines.push('', '[' + routerId(item.model) + ']', ...Object.entries(fields).map(([key, value]) => key + ' = ' + value))
     }
     await mkdir(stateDir, { recursive: true, mode: 0o700 })
@@ -516,10 +419,12 @@ async function readRecord() {
     if (state === 'external') throw fault(409, '端口由其他服务占用。')
     if (state !== 'managed') liveOverride = null
     const old = await settings()
-    if (expectedRevision !== undefined && expectedRevision !== revisionOf(item, old)) throw fault(409, '其他控制器已修改默认参数，请刷新后重新编辑。')
-    const previousOverride = liveOverride
     const before = effective(item, old)
+    if (expectedRevision !== undefined && expectedRevision !== revisionOf(before)) throw fault(409, '其他控制器已修改默认参数，请刷新后重新编辑。')
+    const previousOverride = liveOverride
     const value = { ...before, ...updates }
+    if (!validCombination(value)) throw fault(400, '物理批次不能大于逻辑批次，MTP 批次不能大于主模型批次。')
+    if (value.draftMode === 'dflash2' && !await availableDflash(item)) throw fault(409,'DFlash2 草稿文件缺失或当前运行时不支持，请改用内置 MTP。')
     if (value.placement === 'experts' && value.cacheFit && !await supportsCacheFit()) throw fault(409, '当前 llama.cpp 不支持自动专家缓存，请升级运行时或关闭自动适配。')
     const previous = previousOverride?.model === item.model ? previousOverride.value : before
     const next = saveDefault ? { ...old, [item.model]: value } : old
@@ -557,56 +462,46 @@ async function readRecord() {
     }
   }
 
-  function route(path, method, fn) {
-    ctx.effect(() => ctx.webServer.register({ kind: 'exact', auth: 'required', path: PREFIX + path,
-      handler: async (req, res, peer) => {
-        if (!peer || peer.signal?.aborted) return send(res, 401, { message: 'DSH sign-in required.' })
-        if (req.method !== method) {
-          res.statusCode = 405; res.setHeader('allow', method); res.end(); return
-        }
-        const change = method === 'POST'
-        if (change && busy) return send(res, 409, { message: '已有本地模型操作正在进行。' })
-        if (change) busy = true
-        try {
-          await hydrate()
-          const payload = await fn(req)
-          send(res, payload?.settingsSaved === true ? 502 : 200, payload)
-        } catch (error) {
-          send(res, error.status ?? 502, { message: error.status ? error.message : '本地 llama.cpp 操作失败，请检查运行日志。' })
-        } finally {
-          if (change) busy = false
-        }
-      },
-    }), name + ': ' + method + ' ' + path)
+  function route(name, fn) {
+    register(ctx, name, async (req,res,change) => {
+      if (change && busy) return send(res,409,{message:'已有本地模型操作正在进行。'})
+      if (change) busy = true
+      try {
+        await hydrate()
+        const payload = await fn(req)
+        send(res, 200, payload)
+      } catch (error) {
+        send(res, error.status ?? 502, {message: error.status ? error.message : '本地 llama.cpp 操作失败，请检查运行日志。'})
+      } finally { if (change) busy = false }
+    })
   }
-  const getManaged = async () => {
-    if (await serviceState() !== 'managed') throw fault(409, '请先仅启动 llama.cpp。')
-  }
-  route('/status', 'GET', async () => ({ service: { state: await serviceState(), busy } }))
-  route('/models', 'GET', async () => {
+  route('status', async () => ({ service: { state: await serviceState(), busy } }))
+  route('models', async () => {
     const service = await serviceState()
     const localSettings = await settings()
     const router = service === 'managed' ? await list().catch(() => null) : []
-    const observed = router !== null
-    const cacheFitAvailable = await supportsCacheFit()
+    const observed = service !== 'external' && router !== null
+    const features = await runtimeFeatures()
+    const cacheFitAvailable = features.cacheFit
     return { service: { state: service, busy }, models: await Promise.all(models.map(async item => {
       const present = await installed(item)
       const routerState = observed ? statusOf(router, item.model) : null
       const saved = present ? effective(item, localSettings) : null
       const modelState = !present ? 'missing' : service === 'managed' ? (!observed ? 'unknown' : routerState?.value ?? 'unregistered') : service === 'stopped' ? 'unloaded' : 'unknown'
-      const requestedActive = ['loaded', 'loading', 'sleeping'].includes(modelState) ? (liveOverride?.model === item.model ? liveOverride.value : saved) : null
+      const requestedActive = !busy && ['loaded', 'loading', 'sleeping'].includes(modelState) ? (liveOverride?.model === item.model ? liveOverride.value : saved) : null
       const active = requestedActive?.cacheFit && !cacheFitAvailable ? { ...requestedActive, cacheFit: false, loadMode: 'mmap' } : requestedActive
       return { model: item.model, displayName: item.displayName, installed: present,
         registered: observed ? Boolean(routerState) : null, canLoad: present && service !== 'external' && observed,
         state: modelState, loaded: observed ? routerState?.value === 'loaded' : null, activeSettings: active,
-        settingsRevision: saved ? revisionOf(item, localSettings) : null, supportsMtp: item.supportsMtp === true,
+        settingsRevision: saved ? revisionOf(saved) : null, supportsMtp: item.supportsMtp === true,
+        dflashConfigured: Boolean(item.dflashDraft), supportsDflash2: await availableDflash(item,features),
         supportsVision: Boolean(item.mmproj), supportsExperts: item.expertOffload === true,
         expertLayers: item.expertLayers ?? 0, kvTypes: KV_TYPES, supportsCacheFit: item.expertOffload === true && cacheFitAvailable,
         settings: saved,
         temporary: !!active && !!saved && !sameOptions(active, saved), settingsError: !observed }
     })) }
   })
-  route('/toggle', 'POST', async req => {
+  route('toggle', async req => {
     let target
     if (req.headers?.['content-type']?.includes('application/json')) {
       const body = await bodyOf(req); target=body.target
@@ -618,7 +513,7 @@ async function readRecord() {
     if (target !== state) await (target === 'stopped' ? stop() : start())
     return { service: { state: target, busy: false } }
   })
-  route('/settings', 'POST', async req => {
+  route('settings', async req => {
     const body = await bodyOf(req)
     const item = lookup(body.model)
     const { model, load = false, saveDefault = true, expectedRevision, ...updates } = body
@@ -630,21 +525,21 @@ async function readRecord() {
     const { value } = await configure(item, updates, { saveDefault, load, expectedRevision })
     return { model, settings: value, loaded: load, saved: saveDefault }
   })
-  route('/load', 'POST', async req => {
+  route('load', async req => {
     const body = await bodyOf(req)
     if (Object.keys(body).some(key => key !== 'model')) throw fault(400, '无效的加载请求。')
     const item = lookup(body.model)
     await configure(item, {}, { saveDefault: false, load: true })
     return { model: item.model, service: { state: 'managed', busy: false } }
   })
-  route('/imports', 'GET', async () => ({
+  route('imports', async () => ({
     importRoot, models: (await Promise.all(models.filter(item => item.importFile).map(async item => {
       const source = await modelFile(importRoot, item.importFile)
       return source ? { fileName: item.importFile, model: item.model, displayName: item.displayName,
         bytes: (await stat(source)).size, imported: await installed(item) } : null
     }))).filter(Boolean),
   }))
-  route('/import', 'POST', async req => {
+  route('import', async req => {
     const body = await bodyOf(req)
     const item = models.find(item => item.importFile && item.importFile === body.fileName)
     if (!item || Object.keys(body).some(key => key !== 'fileName')) throw fault(400, '该文件不在导入清单中。')

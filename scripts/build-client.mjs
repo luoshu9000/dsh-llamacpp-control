@@ -5,7 +5,9 @@ import { fileURLToPath } from 'node:url'
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const outFile = resolve(root, 'lib/client.js')
 const source = await readFile(resolve(root, 'src/client.js'), 'utf8')
+const policy = (await readFile(resolve(root, 'lib/model-options.js'), 'utf8')).replace(/^export /gm, '')
 const code = source
+  .replace("import { CTX as CONTEXT_SIZES, BATCH_SIZES, validDraft, draftActive } from '../lib/model-options.js'", policy + '\nconst CONTEXT_SIZES = CTX')
   .replace("import { createElement } from 'react'", "const { createElement } = require('react')")
   .replace("import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'", "const { createSnapshotStore } = require('@deepseek-ai/dsh-client-store')")
   .replace('export const inject =', 'exports.inject =')

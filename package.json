@@ -1,6 +1,6 @@
 {
   "name": "dsh-llamacpp-control",
-  "version": "0.4.0-alpha.3",
+  "version": "0.4.0-alpha.5",
   "description": "A synchronized DSH Web and Windows Desktop control for a managed WSL llama.cpp service.",
   "type": "module",
   "main": "index.js",
@@ -20,7 +20,11 @@
     "package.json",
     "bridge-server.js",
     "bridge-client.js",
-    "lib/bridge-plugin.js"
+    "lib/bridge-plugin.js",
+    "lib/common.js",
+    "lib/model-options.js",
+    "lib/model-preset.js",
+    "docs/INVARIANTS.md"
   ],
   "dsh": {
     "bundle": {
@@ -36,6 +40,6 @@
   "scripts": {
     "build": "node scripts/build-client.mjs",
     "check": "node scripts/check-client-artifact.mjs",
-    "test": "npm run build && npm run check && node scripts/check-host.mjs && node scripts/check-client-ui.mjs && node scripts/check-lifecycle.mjs && node scripts/check-bridge.mjs"
+    "test": "npm run build && npm run check && node scripts/check-host.mjs && node scripts/check-client-ui.mjs && node scripts/check-lifecycle.mjs && node scripts/check-bridge.mjs && node scripts/check-properties.mjs"
   }
 }

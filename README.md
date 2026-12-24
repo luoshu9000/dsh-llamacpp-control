@@ -20,11 +20,24 @@ the correct local endpoint and matching model aliases.
   panel works before starting the router. **仅启动 llama.cpp** still
   starts the router without loading weights.
 - Set context (32K–512K) and KV cache storage type independently of GGUF
-  weight quantization. A tag retains its configured size until edited,
+  weight quantization. **批处理** exposes logical batch (b), physical
+  microbatch (ub), and MTP microbatch. Zero / auto omits the corresponding
+  flag, preserving runtime defaults. Explicit sizes must be non-increasing;
+  a larger setting can improve prompt processing but also consume VRAM.
+  A tag retains its configured size until edited,
   even if that size is not a slider stop. A selected size is a request,
   not a guarantee it fits on the device.
 - For a compatible GGUF, enable MTP and set its draft depth. Vision tags
-  can place the projector on CPU or GPU. MoE tags can leave experts on
+  can place the projector on CPU or GPU. The MTP draft has independent KV
+  precision (default f16); q5_1 reduces the draft's VRAM allocation without
+  changing the target model's KV precision or weights. The target still
+  verifies every speculative token. A model entry may optionally declare
+  a local compatible external draft GGUF as `dflashDraft` (relative to
+  the model root). On a supporting runtime with that file present, the
+  prediction selector offers DFlash2 independently of MTP. Set its
+  draft depth and microbatch separately. See the [DFlash2 parameter sweep](docs/PERFORMANCE-2026-12-25-ROUND3.md) for measured tradeoffs.
+  The main model remains usable
+  with MTP even if the optional drafter is absent. MoE tags can leave experts on
   CPU, pin the routed experts of a model's last few blocks in VRAM, or
   cache hot experts dynamically. Both can be enabled, but consume VRAM
   independently. Whole-layer placement is a separate mode.
@@ -73,6 +86,8 @@ the correct local endpoint and matching model aliases.
         extraShards:
           - qwen4/model-00002-of-00002.gguf
         mmproj: qwen4/mmproj.gguf
+        # Optional compatible, locally prepared external GGUF:
+        # dflashDraft: qwen4/dflash2.gguf
         numCtx: 131072
         expertOffload: true
         expertLayers: 40
@@ -168,7 +183,9 @@ runs even when either DSH instance closes, and ties active runtime settings
 to the managed router instance. Default edits carry a revision so an older
 panel cannot silently overwrite newer settings. The panel polls the shared
 state, distinguishes the live loaded configuration from saved defaults, and
-marks unavailable state rather than pretending the model is stopped.
+marks unavailable state rather than pretending the model is stopped. When
+the panel is closed only the service status is polled; opening refreshes the
+full model catalog, including settings revisions.
 Only one llama.cpp router manages the model weights.
 
 ## Lifecycle safety and DSH compatibility
@@ -198,4 +215,8 @@ host routes, local file and model allowlists, basic import behavior, and
 simulated graceful termination, forced termination, PID reuse, uncertain
 process identity, timeout, and port ownership. Shared-backend tests also
 cover independent clients, default synchronization, stale revision rejection,
-restoration, and the operation allowlist.
+restoration, concurrent revision conflicts, and the operation allowlist.
+Deterministic property checks cover generated option dictionaries, all
+explicit batch combinations, preset translation, expert splits, lifecycle
+state traces, authenticated routes and fragmented UTF-8. See
+[control-plane invariants](docs/INVARIANTS.md) for proofs and boundaries.

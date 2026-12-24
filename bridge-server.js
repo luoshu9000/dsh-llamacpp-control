@@ -1,8 +1,8 @@
 import { createServer } from 'node:net'
 import { Readable } from 'node:stream'
-import { mkdir, lstat, unlink, chmod, readFile, writeFile, rename } from 'node:fs/promises'
+import { mkdir, lstat, unlink, chmod, readFile } from 'node:fs/promises'
 import { join, isAbsolute } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { ROUTES as methods, atomic } from './lib/common.js'
 import { applyLocal } from './index.js'
 
 process.umask(0o077)
@@ -12,11 +12,10 @@ const dir=join(root,'run'), socketPath=join(dir,'control-v1.sock'), configPath=j
 await mkdir(dir,{recursive:true,mode:0o700})
 // Started only under an OS-held flock. A stale socket is removed only if it is a socket.
 try{if(!(await lstat(socketPath)).isSocket())throw Error('Unexpected bridge socket path');await unlink(socketPath)}catch(e){if(e.code!=='ENOENT')throw e}
-const methods={status:'GET',models:'GET',toggle:'POST',settings:'POST',load:'POST',imports:'GET',import:'POST'}
 let routes=new Map(),loaded='',inflight=0,activePost=false,configPromise
 const peer={signal:new AbortController().signal}
 async function readKey(){const key=(await readFile(keyPath,'utf8')).trim();if(!/^[A-Za-z0-9_.~-]{24,256}$/.test(key))throw Error('Invalid key');return key}
-async function saveKey(key){const p=keyPath+'.'+randomUUID();try{await writeFile(p,key+'\n',{mode:0o600,flag:'wx'});await rename(p,keyPath)}finally{await unlink(p).catch(()=>{})}}
+const saveKey = key => atomic(keyPath, key+'\n')
 async function reloadConfig(){
  const raw=await readFile(configPath,'utf8')
  if(raw===loaded)return

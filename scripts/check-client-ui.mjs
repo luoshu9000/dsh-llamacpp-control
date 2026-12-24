@@ -2,13 +2,15 @@ import assert from 'node:assert/strict'
 
 let registration
 let slotRegistration
+const slotRegistrations=new Map()
 let sent
+const effects=[]
 const model = {
   model: 'qwen4:test', displayName: 'Qwen4', installed: true, registered: true,
   canLoad: true, loaded: false, supportsMtp: true, settingsError: false,
   supportsVision: true, supportsExperts: true, expertLayers: 40, kvTypes: ['q5_1', 'q8_0'],
   settings: { numCtx: 65536, mtp: 1, kvType: 'q5_1', visionDevice: 'cpu', placement: 'experts',
-    gpuLayers: 0, expertGpuLayers: 0, hotCacheMiB: 768, hotCpuPercent: 90, cacheFit: false, loadMode: 'mmap' },
+    gpuLayers: 0, expertGpuLayers: 0, hotCacheMiB: 768, hotCpuPercent: 90, cacheFit: false, loadMode: 'mmap', batchSize:0, ubatchSize:0, draftUbatch:0, draftKvType:'f16', draftMode:'mtp', dflashDepth:0 },
 }
 const realWindow = globalThis.window
 const realFetch = globalThis.fetch
@@ -27,15 +29,22 @@ try {
     throw new Error(`Unexpected module: ${name}`)
   })
   bundle.apply({
-    effect() {},
+    effect(run) { effects.push(run) },
     slots: {
-      inject(name, callback) {
-        if (name === 'conversation.session.header.utilities') callback()
+      inject(_name, callback) { callback() },
+      register(config, Component) {
+        slotRegistrations.set(config.name,{config,Component})
+        if(config.name==='conversation.session.header.utilities')slotRegistration={config,Component}
       },
-      register(config, Component) { slotRegistration = { config, Component } },
     },
   })
+  assert.equal(slotRegistrations.size,2)
+  const rootProps=slotRegistrations.get('conversation.header.leading').config.inject()
   const props = slotRegistration.config.inject()
+  assert.equal(rootProps.owner,'root')
+  assert.equal(props.owner,'session')
+  assert.equal(rootProps.hooks.llamaCppControl,props.hooks.llamaCppControl)
+
   // Match DSH slot assembly: hook names become useX props, not hand-wired props.
   const hooks = Object.fromEntries(Object.entries(props.hooks).map(([name, source]) =>
     ['use' + name[0].toUpperCase() + name.slice(1), selector => selector(source.getSnapshot())]))
@@ -105,6 +114,38 @@ try {
   assert.ok(!renderDialog().some(node => node.type === 'input' && node.props['aria-label'] === '热专家缓存'))
   await button('仅保存默认参数').props.onClick()
   assert.deepEqual(sent, { model: model.model, cacheFit: true, loadMode: 'none', hotCpuPercent: 0, saveDefault: true, load: false })
+  // Exercise actual controls and cross-field validation, not only controller test calls.
+  globalThis.fetch = async (url,options) => {
+    if(url==='/llamacpp-control/settings'){sent=JSON.parse(options.body);return Response.json({})}
+    return Response.json({service:{state:'stopped'},models:[model]})
+  }
+  const batchSelect=label=>renderDialog().find(node=>node.type==='label'&&node.children.some(child=>child?.type==='span'&&child.children.includes(label))).children.find(child=>child?.type==='select')
+  for(const n of [128,256,512,1024,2048]) {
+    batchSelect('逻辑批次（b）').props.onChange({target:{value:String(n)}})
+    batchSelect('物理微批次（ub）').props.onChange({target:{value:String(n)}})
+    batchSelect('MTP 微批次').props.onChange({target:{value:String(n)}})
+    assert.equal(store.getSnapshot().draft.batchSize,n)
+    await button('应用并加载').props.onClick()
+    assert.deepEqual(sent,{model:model.model,batchSize:n,ubatchSize:n,draftUbatch:n,saveDefault:false,load:true})
+  }
+  for(const type of ['q8_0','q5_1','q4_0']){
+    batchSelect('MTP 草稿 KV 精度').props.onChange({target:{value:type}})
+    await button('应用并加载').props.onClick()
+    assert.deepEqual(sent,{model:model.model,draftKvType:type,saveDefault:false,load:true})
+  }
+  const dflashModel={...model,dflashConfigured:true,supportsDflash2:true,settings:{...model.settings,dflashDepth:3}}
+  store.set({...store.getSnapshot(),models:[dflashModel],selected:model.model,dialogOwner:'session'})
+  batchSelect('预测方式').props.onChange({target:{value:'dflash2'}})
+  assert.ok(renderDialog().some(n=>n.type==='input'&&n.props.type==='number'&&n.props.value===3))
+  assert.ok(renderDialog().some(n=>n.type==='span'&&n.children.includes('DFlash2 微批次')))
+  assert.ok(!renderDialog().some(n=>n.props['aria-label']==='MTP 多 Token 预测'))
+  props.setOption('dflashDepth',4)
+  await button('应用并加载').props.onClick()
+  assert.deepEqual(sent,{model:model.model,draftMode:'dflash2',dflashDepth:4,saveDefault:false,load:true})
+  store.set({...store.getSnapshot(),models:[model],selected:model.model})
+  props.setOption('batchSize',128);props.setOption('ubatchSize',512)
+  assert.equal(button('应用并加载').props.disabled,true)
+  props.choose(model.model)
   // A failed background poll must not leave a stale red banner after recovery.
   globalThis.fetch = async () => { throw new Error('transient connection error') }
   await props.open('session', { focus() {} })
@@ -120,6 +161,23 @@ try {
   assert.equal(store.getSnapshot().service, 'stopped')
   assert.ok(!renderDialog().some(node => node.type === 'p' && node.children.some(s => typeof s === 'string' && s.includes('正在自动重连'))))
   assert.equal(button('启动并加载').props.disabled, false)
+  // Startup only asks for status; opening during an outstanding status poll
+  // must still request a fresh catalog before allowing interaction.
+  props.close()
+  let release
+  const statusCalls=[]
+  globalThis.fetch=async url=>{
+    statusCalls.push(url)
+    if(url.endsWith('/status')) return new Promise(resolve=>{release=()=>resolve(Response.json({service:{state:'managed'}}))})
+    return Response.json({service:{state:'managed'},models:[{...model,state:'loaded',loaded:true}]})
+  }
+  const dispose=effects[0]()
+  const opening=props.open('session',{focus(){}})
+  assert.deepEqual(statusCalls,['/llamacpp-control/status'])
+  release();await opening
+  assert.deepEqual(statusCalls,['/llamacpp-control/status','/llamacpp-control/models'])
+  assert.equal(store.getSnapshot().activeModel,model.model)
+  dispose()
   console.log('DSH client render, theme, accessibility, settings and connection recovery checks passed.')
 } finally {
   globalThis.window = realWindow
